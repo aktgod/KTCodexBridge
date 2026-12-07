@@ -1,5 +1,7 @@
 # KTCodexBridge
 
+English | [简体中文](README.zh-CN.md)
+
 Zero-dependency MCP (Model Context Protocol) bridge connecting **Antigravity (Gemini)** with the native **Windows ChatGPT / Codex Desktop App**.
 
 Put **Antigravity on the left** (planning, frontend, review & acceptance) and **Codex Desktop on the right** (backend implementation, code audits, scripts, or second-opinion debugging)—watch Codex work live in its native window while Antigravity dispatches tasks, tracks progress, and collects structured results automatically.
