@@ -269,11 +269,11 @@ async function run() {
 
     client = new McpClient();
     const init = await client.request("initialize", { protocolVersion: "2024-11-05" });
-    assert.equal(init.result.serverInfo.version, "1.1.0");
+    assert.equal(init.result.serverInfo.version, "1.1.1");
 
     const listed = await client.callTool("codex_list_threads", { limit: 10 });
     assert.equal(listed.threads.length, 2);
-    console.log("[PASS] 0. Handshake (v1.1.0) & codex_list_threads");
+    console.log("[PASS] 0. Handshake (v1.1.1) & codex_list_threads");
 
     // Verify migration finished cleanly and retired legacy file
     assert.equal(fs.existsSync(legacyStatePath), false, "Legacy state.json should be renamed to .migrated");
@@ -815,7 +815,7 @@ process.exit(1);
       },
     });
     const doctor = JSON.parse(doctorRaw);
-    assert.equal(doctor.version, "1.1.0");
+    assert.equal(doctor.version, "1.1.1");
     assert.equal(doctor.redacted, true);
     assert.ok(doctor.checks.environment);
     assert.ok(doctor.checks.queue_capability);
@@ -885,6 +885,30 @@ process.exit(1);
           duration_ms: 400,
         },
       },
+      {
+        timestamp: new Date().toISOString(),
+        ordinal: 114,
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          turn_id: "turn_v11_two_json_blocks",
+          last_agent_message:
+            '示例配置：\n```json\n{"example": 1}\n```\n\n最终交付：\n```json\n{"type": "kt-delivery-v1", "changed_files": ["x.js"], "checks": [], "blockers": []}\n```\n',
+          duration_ms: 400,
+        },
+      },
+      {
+        timestamp: new Date().toISOString(),
+        ordinal: 115,
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          turn_id: "turn_v11_inline_backticks",
+          last_agent_message:
+            '提示：请不要写成行内 ```json\n{"type": "kt-delivery-v1", "changed_files": []}\n```',
+          duration_ms: 400,
+        },
+      },
     ]);
 
     const rFallbackOk = await client.callTool("codex_result", {
@@ -918,7 +942,21 @@ process.exit(1);
       "fence",
       "Broken standard kt-delivery-v1 fence must NOT fall back to json block"
     );
-    console.log("[PASS] 11. v1.1.0 kt-delivery-v1 narrow json fallback & precedence");
+
+    const rTwoJson = await client.callTool("codex_result", {
+      thread: THREAD_GIT,
+      turn_id: "turn_v11_two_json_blocks",
+    });
+    assert.equal(rTwoJson.delivery.status, "parsed", "Earlier plain json block must not break trailing delivery json block");
+    assert.equal(rTwoJson.delivery.matched_via, "json_type_fallback");
+    assert.deepEqual(rTwoJson.delivery.data.changed_files, ["x.js"]);
+
+    const rInlineBackticks = await client.callTool("codex_result", {
+      thread: THREAD_GIT,
+      turn_id: "turn_v11_inline_backticks",
+    });
+    assert.equal(rInlineBackticks.delivery.status, "missing", "Inline ```json must NOT be parsed as fenced block");
+    console.log("[PASS] 11. v1.1.1 kt-delivery-v1 narrow json fallback, multi-block, & inline fence guard");
 
     // -----------------------------------------------------------------------
     // Suite 12 (v1.1.0): expected_cwd pre-queue guardrail & idempotency interaction
@@ -976,6 +1014,57 @@ process.exit(1);
       /must be an absolute Windows path/i
     );
 
+    // Explicit empty string, whitespace, or null expected_cwd MUST be rejected (not bypassed)
+    for (const badVal of ["", "   ", null]) {
+      await assert.rejects(
+        () =>
+          client.callTool("codex_dispatch", {
+            thread: THREAD_GIT,
+            message: "空目录测试",
+            request_id: "req_cwd_guard_1",
+            expected_cwd: badVal,
+          }),
+        /non-empty absolute path/i
+      );
+      assert.equal(fs.existsSync(path.join(stateDir, "req_cwd_guard_1.json")), false);
+    }
+
+    // Drive root & UNC root normalization checks
+    const THREAD_DRIVE_ROOT = "01a24f00-0000-7000-8000-000000000091";
+    const THREAD_UNC_ROOT = "01a24f00-0000-7000-8000-000000000092";
+    fs.writeFileSync(
+      path.join(sessionsDir, `rollout-2026-12-07T14-06-00-${THREAD_DRIVE_ROOT}.jsonl`),
+      JSON.stringify({ timestamp: "2026-12-07T06:06:00.000Z", ordinal: 1, type: "session_meta", payload: { id: THREAD_DRIVE_ROOT, cwd: "E:\\" } }) + "\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(sessionsDir, `rollout-2026-12-07T14-07-00-${THREAD_UNC_ROOT}.jsonl`),
+      JSON.stringify({ timestamp: "2026-12-07T06:07:00.000Z", ordinal: 1, type: "session_meta", payload: { id: THREAD_UNC_ROOT, cwd: "\\\\FileServer\\Projects\\" } }) + "\n",
+      "utf8"
+    );
+    fs.appendFileSync(
+      path.join(codexHome, "session_index.jsonl"),
+      [
+        JSON.stringify({ id: THREAD_DRIVE_ROOT, thread_name: "盘符根线程", updated_at: "2026-12-07T06:06:00.000Z" }),
+        JSON.stringify({ id: THREAD_UNC_ROOT, thread_name: "UNC根线程", updated_at: "2026-12-07T06:07:00.000Z" }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const dDriveOk = await client.callTool("codex_dispatch", {
+      thread: THREAD_DRIVE_ROOT,
+      message: "盘符根匹配",
+      request_id: "req_cwd_drive_root",
+      expected_cwd: "e:/",
+    });
+    assert.equal(dDriveOk.ok, true);
+    const dUncOk = await client.callTool("codex_dispatch", {
+      thread: THREAD_UNC_ROOT,
+      message: "UNC根匹配",
+      request_id: "req_cwd_unc_root",
+      expected_cwd: "//fileserver/projects",
+    });
+    assert.equal(dUncOk.ok, true);
+
     // Reuse same request_id with normalized case + trailing slash -> succeeds
     const dCwdOk = await client.callTool("codex_dispatch", {
       thread: THREAD_GIT,
@@ -994,7 +1083,7 @@ process.exit(1);
     });
     assert.equal(dCwdReplay.idempotent_replay, true);
     assert.equal(dCwdReplay.dispatch_id, dCwdOk.dispatch_id);
-    console.log("[PASS] 12. v1.1.0 expected_cwd pre-queue guardrail & normalization");
+    console.log("[PASS] 12. v1.1.1 expected_cwd guardrail (empty/null reject, drive/UNC root, reuse)");
 
     // -----------------------------------------------------------------------
     // Suite 13 (v1.1.0): require_session_file filters BEFORE limit
@@ -1076,25 +1165,132 @@ process.exit(1);
     assert.equal(rRunTimedOut.wait_timed_out, true);
     assert.equal(rRunTimedOut.latest_update, "正在编译后端模块");
 
-    // delivery_unconfirmed with wait_seconds: 3 -> immediate return, NO wait_timed_out
+    // delivery_unconfirmed with wait_seconds: 3 -> IMMEDIATE return (<1.5s), NO wait_timed_out
+    const tUnconf = Date.now();
     const rUnconfWait = await client.callTool("codex_result", {
       request_id: "req_legacy_unconfirmed",
       wait_seconds: 3,
     });
+    const unconfMs = Date.now() - tUnconf;
     assert.equal(rUnconfWait.status, "delivery_unconfirmed");
     assert.equal(rUnconfWait.wait_timed_out, undefined);
+    assert.ok(unconfMs < 1500, `Expected immediate return on delivery_unconfirmed, took ${unconfMs}ms`);
 
-    // observation degraded with wait_seconds: 3 -> immediate return, NO wait_timed_out
+    // observation degraded with wait_seconds: 3 -> IMMEDIATE return (<1.5s), NO wait_timed_out
     const bak2 = SESSION_GIT + ".bak2";
     fs.renameSync(SESSION_GIT, bak2);
+    const tDegraded = Date.now();
     const rDegradedWait = await client.callTool("codex_result", {
-      dispatch_id: dReview.dispatch_id,
+      dispatch_id: dCwdOk.dispatch_id,
       wait_seconds: 3,
     });
+    const degradedMs = Date.now() - tDegraded;
     fs.renameSync(bak2, SESSION_GIT);
     assert.equal(rDegradedWait.observation_status, "degraded");
     assert.equal(rDegradedWait.wait_timed_out, undefined);
-    console.log("[PASS] 14. v1.1.0 codex_result early return & wait_timed_out semantics");
+    assert.ok(degradedMs < 1500, `Expected immediate return on degraded observation, took ${degradedMs}ms`);
+
+    // dispatching record must NOT set wait_timed_out even if wait_seconds expires
+    fs.writeFileSync(
+      path.join(stateDir, "req_still_dispatching.json"),
+      JSON.stringify({
+        schema_version: 2,
+        dispatch_id: "pending:req_still_dispatching",
+        request_id: "req_still_dispatching",
+        thread_id: THREAD_GIT,
+        thread_name: "Git审阅线程",
+        task_tag: "[kt-task:req_still_dispatching]",
+        message: "still dispatching",
+        baseline_line: 999,
+        dispatched_at: new Date().toISOString(),
+        delivery_state: "dispatching",
+        last_known_status: "dispatching",
+        turn_id: null,
+      }),
+      "utf8"
+    );
+    const rDispatchingWait = await client.callTool("codex_result", {
+      request_id: "req_still_dispatching",
+      wait_seconds: 1,
+    });
+    assert.equal(rDispatchingWait.status, "dispatching");
+    assert.equal(rDispatchingWait.wait_timed_out, undefined, "dispatching must NOT set wait_timed_out");
+
+    // Transition during wait: running -> completed mid-wait must return completed without wait_timed_out
+    appendEvents(SESSION_GIT, [
+      {
+        timestamp: new Date().toISOString(),
+        ordinal: 130,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          turn_id: "turn_v11_mid_complete",
+          item: { type: "AgentMessage", id: "c_mid_1", phase: "commentary", content: [{ type: "Text", text: "即将完成" }] },
+        },
+      },
+    ]);
+    setTimeout(() => {
+      appendEvents(SESSION_GIT, [
+        {
+          timestamp: new Date().toISOString(),
+          ordinal: 131,
+          type: "event_msg",
+          payload: {
+            type: "task_complete",
+            turn_id: "turn_v11_mid_complete",
+            last_agent_message: "等待期间顺利完成。",
+            duration_ms: 600,
+          },
+        },
+      ]);
+    }, 500);
+    const rMidComplete = await client.callTool("codex_result", {
+      thread: THREAD_GIT,
+      turn_id: "turn_v11_mid_complete",
+      wait_seconds: 5,
+    });
+    assert.equal(rMidComplete.status, "completed");
+    assert.equal(rMidComplete.wait_timed_out, undefined);
+    assert.equal(rMidComplete.final_message, "等待期间顺利完成。");
+
+    // Transition during wait: running -> waiting_approval mid-wait must return early without wait_timed_out
+    appendEvents(SESSION_GIT, [
+      {
+        timestamp: new Date().toISOString(),
+        ordinal: 132,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          turn_id: "turn_v11_mid_approval",
+          item: { type: "AgentMessage", id: "c_mid_2", phase: "commentary", content: [{ type: "Text", text: "准备请求审批" }] },
+        },
+      },
+    ]);
+    setTimeout(() => {
+      appendEvents(SESSION_GIT, [
+        {
+          timestamp: new Date().toISOString(),
+          ordinal: 133,
+          type: "event_msg",
+          payload: {
+            type: "exec_approval_request",
+            turn_id: "turn_v11_mid_approval",
+            reason: "Approve hotfix",
+          },
+        },
+      ]);
+    }, 500);
+    const tMidApp = Date.now();
+    const rMidApproval = await client.callTool("codex_result", {
+      thread: THREAD_GIT,
+      turn_id: "turn_v11_mid_approval",
+      wait_seconds: 5,
+    });
+    const midAppMs = Date.now() - tMidApp;
+    assert.equal(rMidApproval.status, "waiting_approval");
+    assert.equal(rMidApproval.wait_timed_out, undefined);
+    assert.ok(midAppMs < 3000, `Expected early return on mid-wait waiting_approval, took ${midAppMs}ms`);
+    console.log("[PASS] 14. v1.1.1 codex_result early return, mid-wait transitions, & wait_timed_out bounds");
 
     console.log("\nALL 15 VERIFICATION SUITES (0..14) PASSED!");
   } finally {

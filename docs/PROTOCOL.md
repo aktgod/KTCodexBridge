@@ -1,4 +1,4 @@
-# KTCodexBridge Protocol & Recovery Semantics (v1.1.0)
+# KTCodexBridge Protocol & Recovery Semantics (v1.1.1)
 
 This document defines the stable tool contracts, state machine transitions, idempotency rules, and structured delivery schema (`kt-delivery-v1`) for **KTCodexBridge**.
 
@@ -60,7 +60,7 @@ Execution status is strictly separated from log readability:
 3. **Same `request_id`, Different Task**: Reusing an existing `request_id` with a different `thread`, `message`, or `advisory_mode` fails immediately with an `Idempotency conflict` error. Always allocate a fresh `request_id` for a new task or rework round.
 4. **Pre-Queue Directory Guardrail (`expected_cwd`)**: When `expected_cwd` (an absolute Windows drive or UNC path) is passed to `codex_dispatch`, new dispatches strictly compare the normalized path against the thread's `cwd` **before** Phase 1 placeholder creation. Mismatches or `cwd: null` are rejected without consuming `request_id`. Idempotent replays return the original record without re-checking `expected_cwd`.
 5. **Retention Pruning**: Only `confirmed` records in terminal states (`completed`, `failed`, `aborted`) older than the retention window (default: 7 days) are eligible for cleanup. `dispatching`, `delivery_unconfirmed`, `queued`, `running`, and `waiting_approval` records are never pruned automatically.
-6. **Long Waits & `resume`**: `codex_result` supports `wait_seconds` up to `300` (recommended `60–120`, default `90` for Antigravity clients whose MCP tool timeout is ~180s). Polling returns **immediately** on `waiting_approval`, `observation_status: "degraded"`, or `delivery_unconfirmed` (never setting `wait_timed_out`). Non-terminal responses include `elapsed_sec`, `last_event_age_sec`, and `latest_update`; `wait_timed_out: true` is set only when `wait_seconds > 0` expires while still `queued`/`dispatching`/`running`. `codex_dispatch(resume: true)` defaults to `false`; on Microsoft Store Codex Desktop it may emit a local daemon warning—inspect the original `request_id` rather than re-dispatching.
+6. **Long Waits & `resume`**: `codex_result` supports `wait_seconds` up to `300` (defaults to `0` when omitted; recommended `60–120`, e.g. `90`, for Antigravity clients whose MCP tool timeout is ~180s). Polling returns **immediately** on `waiting_approval`, `observation_status: "degraded"`, or `delivery_unconfirmed` (never setting `wait_timed_out`). Non-terminal responses include `elapsed_sec`, `last_event_age_sec`, and `latest_update`; `wait_timed_out: true` is set only when `wait_seconds > 0` expires while still `queued` or `running`. `codex_dispatch(resume: true)` defaults to `false`; on Microsoft Store Codex Desktop it may emit a local daemon warning—inspect the original `request_id` rather than re-dispatching.
 
 ---
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * KTCodexBridge MCP Server (v1.1.0, zero-dependency Node.js ESM)
+ * KTCodexBridge MCP Server (v1.1.1, zero-dependency Node.js ESM)
  * Bridges Antigravity (Gemini) with Windows ChatGPT/Codex Desktop App.
  *
  * Dispatch channel : bundled `codex.exe queue --thread <uuid> --message <text>`
@@ -26,7 +26,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-desktop";
-const SERVER_VERSION = "1.1.0";
+const SERVER_VERSION = "1.1.1";
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 const SESSIONS_DIR = path.join(CODEX_HOME, "sessions");
@@ -394,6 +394,42 @@ function readSessionIndex() {
   return Array.from(byId.values()).sort((a, b) =>
     (b.updated_at || "").localeCompare(a.updated_at || "")
   );
+}
+
+function buildSessionFileIndex() {
+  const index = new Map(); // threadId -> { full, mtimeMs }
+  if (!fs.existsSync(SESSIONS_DIR)) return index;
+
+  function walk(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        const m = entry.name.match(/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
+        if (!m) continue;
+        const tid = m[1].toLowerCase();
+        try {
+          const stat = fs.statSync(full);
+          const prev = index.get(tid);
+          if (!prev || stat.mtimeMs > prev.mtimeMs) {
+            index.set(tid, { full, mtimeMs: stat.mtimeMs });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  walk(SESSIONS_DIR);
+  return index;
 }
 
 function findSessionFile(threadId) {
@@ -895,6 +931,41 @@ function validateDeliveryObject(rawObj, matchedVia) {
   };
 }
 
+function extractFencedBlocks(text) {
+  const blocks = [];
+  const lines = text.split(/\r?\n/);
+  let inBlock = false;
+  let lang = "";
+  let contentLines = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!inBlock) {
+      const openMatch = line.match(/^[ ]{0,3}```([^\s`]*)[ \t]*$/);
+      if (openMatch) {
+        inBlock = true;
+        lang = (openMatch[1] || "").trim().toLowerCase();
+        contentLines = [];
+      }
+    } else {
+      if (/^[ ]{0,3}```[ \t]*$/.test(line)) {
+        blocks.push({
+          lang,
+          content: contentLines.join("\n"),
+          endLine: i,
+        });
+        inBlock = false;
+        lang = "";
+        contentLines = [];
+      } else {
+        contentLines.push(line);
+      }
+    }
+  }
+
+  return { blocks, lines };
+}
+
 function parseDeliveryBlock(finalMessage) {
   if (!finalMessage || typeof finalMessage !== "string") {
     return {
@@ -904,18 +975,20 @@ function parseDeliveryBlock(finalMessage) {
     };
   }
 
+  const { blocks, lines } = extractFencedBlocks(finalMessage);
+
   // 1. Standard fenced ```kt-delivery-v1 block always takes precedence (take last complete block)
-  const fenceRegex = /```kt-delivery-v1[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
-  let match = null;
   let lastFence = null;
-  while ((match = fenceRegex.exec(finalMessage)) !== null) {
-    lastFence = match;
+  for (const b of blocks) {
+    if (b.lang === "kt-delivery-v1") {
+      lastFence = b;
+    }
   }
 
   if (lastFence) {
     let rawObj;
     try {
-      rawObj = JSON.parse(lastFence[1].trim());
+      rawObj = JSON.parse(lastFence.content.trim());
     } catch (err) {
       return {
         status: "invalid",
@@ -928,9 +1001,26 @@ function parseDeliveryBlock(finalMessage) {
     return validateDeliveryObject(rawObj, "fence");
   }
 
-  // 2. Narrow fallback: ONLY check a trailing complete ```json block (only whitespace allowed after)
-  const trailingJsonMatch = finalMessage.match(/```json[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t\r\n]*$/i);
-  if (!trailingJsonMatch) {
+  // 2. Narrow fallback: ONLY inspect the last complete block if it is ```json at the very end (trailing whitespace only)
+  if (blocks.length === 0) {
+    return {
+      status: "missing",
+      source: "self_reported",
+      format: "kt-delivery-v1",
+    };
+  }
+
+  const lastBlock = blocks[blocks.length - 1];
+  if (lastBlock.lang !== "json") {
+    return {
+      status: "missing",
+      source: "self_reported",
+      format: "kt-delivery-v1",
+    };
+  }
+
+  const trailingText = lines.slice(lastBlock.endLine + 1).join("\n");
+  if (trailingText.trim() !== "") {
     return {
       status: "missing",
       source: "self_reported",
@@ -940,7 +1030,7 @@ function parseDeliveryBlock(finalMessage) {
 
   let fallbackObj;
   try {
-    fallbackObj = JSON.parse(trailingJsonMatch[1].trim());
+    fallbackObj = JSON.parse(lastBlock.content.trim());
   } catch {
     return {
       status: "missing",
@@ -1187,24 +1277,29 @@ async function toolListThreads(args = {}) {
     );
   }
 
-  const enriched = [];
+  // Single O(files) scan of sessions directory; only read cwd for the top `limit` returned threads
+  const fileIndex = buildSessionFileIndex();
+  let totalMatched = 0;
+  const sliced = [];
+
   for (const t of threads) {
-    const file = findSessionFile(t.id);
-    const hasSession = Boolean(file);
+    const entry = fileIndex.get(String(t.id).toLowerCase()) || null;
+    const hasSession = Boolean(entry);
     if (requireSessionFile && !hasSession) continue;
-    enriched.push({
-      thread_id: t.id,
-      thread_name: t.thread_name,
-      updated_at: t.updated_at,
-      cwd: file ? readSessionCwd(file) : null,
-      has_session_file: hasSession,
-    });
+    totalMatched += 1;
+    if (sliced.length < limit) {
+      sliced.push({
+        thread_id: t.id,
+        thread_name: t.thread_name,
+        updated_at: t.updated_at,
+        cwd: entry ? readSessionCwd(entry.full) : null,
+        has_session_file: hasSession,
+      });
+    }
   }
 
-  const sliced = enriched.slice(0, limit);
-
   return {
-    total_matched: enriched.length,
+    total_matched: totalMatched,
     returned: sliced.length,
     codex_exe: findCodexExe(),
     threads: sliced,
@@ -1381,7 +1476,8 @@ async function toolDispatch(args = {}) {
   const cwd = readSessionCwd(sessionFile);
 
   // Pre-queue directory guardrail (runs before Phase 1 placeholder so rejected calls do not pollute request_id)
-  if (expected_cwd !== undefined && expected_cwd !== null && String(expected_cwd).trim() !== "") {
+  // Only omitted `expected_cwd` skips validation; explicit empty string, whitespace, or null must be rejected.
+  if (Object.prototype.hasOwnProperty.call(args, "expected_cwd") && expected_cwd !== undefined) {
     const expectedNorm = normalizeWindowsAbsolutePath(expected_cwd);
     if (!cwd) {
       throw new Error(
@@ -1794,7 +1890,7 @@ async function toolResult(args = {}) {
         : record
           ? "Message is still queued and has not started a matching turn yet."
           : "No turns found in this thread.";
-    const waitTimedOut = hitWaitDeadline && (status === "queued" || status === "dispatching");
+    const waitTimedOut = hitWaitDeadline && status === "queued";
     return {
       thread_id: resolvedThread.id,
       thread_name: resolvedThread.thread_name,
