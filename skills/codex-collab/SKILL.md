@@ -10,7 +10,7 @@ description: 仅当用户明确点名与 Codex（或 ChatGPT 桌面端）协作�
 - **体量分流**：几行小修或查文件默认本地直接完成；但只要用户明确要求跨端执行（如指定审计、第二意见或派给 Codex），即按指令派发。
 
 ## 2. 绑定与派发
-- **UUID 绑定**：首次调用 `codex_list_threads` 核对 `cwd` 与 `thread_id`，之后派发一律传 `thread_id`（UUID）。
+- **UUID 绑定与目录护栏**：首次调用 `codex_list_threads(require_session_file: true)` 核对 `cwd` 与 `thread_id`，之后派发一律传 `thread_id`（UUID），并在新派发时传 `expected_cwd`（严格比对线程根目录，避免跨目录错位；默认不传 `resume: true`，避免微软商店版 local daemon 警告）。协作项目优先直接在 Git 仓库根目录开发，便于 `git diff` 逐行验收；非 Git 目录则用文件清单 + 编译/测试夹具验收。
 - **幂等与冻结**：
   - 每次新任务生成唯一 `request_id`；超时重试必须**冻结原 `request_id`、原载荷与规格版本**。
   - 桥接幂等校验比对 `thread`、去首尾空白的 `message` 与 `advisory_mode`（修改 `resume` 或 `check_workspace_status` 不会重新入队）。遇 `Idempotency conflict` 先核对原请求，**严禁随手换新 ID 绕过**。
@@ -31,7 +31,8 @@ description: 仅当用户明确点名与 Codex（或 ChatGPT 桌面端）协作�
 
 ## 4. 状态监控、异常处置与接管
 - **统一恢复键**：`codex_dispatch` 遇 CLI 失败可能返回 MCP `isError`，回执不匹配可能返回 `ok: false` + `pending:<request_id>`；**所有未确认场景统一用原 `request_id` 调 `codex_status` / `codex_result`**。
-- **沉默不作重派依据**：`queued` 仅表示已入队；`delivery_unconfirmed`、`observation_status: "degraded"` 或 45 秒无新事件时保留最近状态继续复查（注意 `codex_result(wait_seconds: 30)` 在未认领或观测降级时会提前返回）。
+- **长任务与分段等待**：优先按自然验收点拆成 2～5 分钟的聚焦批次（但不为拆而拆）；Antigravity 侧调用 `codex_result` 固定用 `wait_seconds: 90`（严禁超过 `120`，防止撞 180s MCP 客户端超时），若返回 `wait_timed_out: true` 则结合附带的 `latest_update` 继续下一段等待。
+- **沉默不作重派依据**：`queued` 仅表示已入队；`delivery_unconfirmed`、`observation_status: "degraded"` 或 45 秒无新事件时保留最近状态继续复查（`codex_result` 在 `waiting_approval`、未认领或观测降级时会立即提前返回）。
 - **审批与中止**：`waiting_approval` 立即提醒用户去右侧审阅点击；用户拒绝审批或 `aborted` / `failed` 时，读取 `abort_reason` / `error_detail` 向用户汇报，**拒批后不得自动重派**。
 - **单边额度耗尽 / 接管清单（桥接无额度查询与取消接口）**：
   1. 另行确认原端已彻底停止；
@@ -46,7 +47,7 @@ description: 仅当用户明确点名与 Codex（或 ChatGPT 桌面端）协作�
 - **返工熔断**：同一任务最多自动返工 **2 次**（按任务累计，换新 `request_id` 不重置）；第 2 次仍未通过、或验收标准不清/权限受阻时立即停止，汇总差异、失败检查与待决事项交由用户拍板。
 
 ## 6. 结构化回执格式（`kt-delivery-v1`）
-需要结构化验收时，要求 Codex 在回复末尾附带下述块（桥接从完整回复解析 `delivery`，返回的 `final_message` 默认上限 `12,000` 字符并在超长时标记 `truncated: true`，可传 `max_chars` 读取更多；`missing`/`invalid` 不影响回合状态）：
+需要结构化验收时，要求 Codex 在回复末尾附带下述块，并**明确强调代码块语言标识必须写 `kt-delivery-v1`，不要写成 `json`**（桥接从完整回复解析 `delivery`，标准围栏优先，无标准围栏时仅对末尾带精确 `type`/`format: "kt-delivery-v1"` 标记的 `json` 块做窄回退；返回的 `final_message` 默认上限 `12,000` 字符并在超长时标记 `truncated: true`，可传 `max_chars` 读取更多；`missing`/`invalid` 不影响回合状态）：
 
 ````markdown
 ```kt-delivery-v1

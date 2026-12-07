@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * KTCodexBridge MCP Server (v1.0.1, zero-dependency Node.js ESM)
+ * KTCodexBridge MCP Server (v1.1.0, zero-dependency Node.js ESM)
  * Bridges Antigravity (Gemini) with Windows ChatGPT/Codex Desktop App.
  *
  * Dispatch channel : bundled `codex.exe queue --thread <uuid> --message <text>`
@@ -26,7 +26,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-desktop";
-const SERVER_VERSION = "1.0.1";
+const SERVER_VERSION = "1.1.0";
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 const SESSIONS_DIR = path.join(CODEX_HOME, "sessions");
@@ -776,52 +776,17 @@ function parseSessionTurns(filePath) {
 
 const VALID_CHECK_STATUSES = new Set(["passed", "failed", "not_run"]);
 
-function parseDeliveryBlock(finalMessage) {
-  if (!finalMessage || typeof finalMessage !== "string") {
-    return {
-      status: "missing",
-      source: "self_reported",
-      format: "kt-delivery-v1",
-    };
-  }
-
-  const regex = /```kt-delivery-v1[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
-  let match = null;
-  let lastMatch = null;
-  while ((match = regex.exec(finalMessage)) !== null) {
-    lastMatch = match;
-  }
-
-  if (!lastMatch) {
-    return {
-      status: "missing",
-      source: "self_reported",
-      format: "kt-delivery-v1",
-    };
-  }
-
-  let rawObj;
-  try {
-    rawObj = JSON.parse(lastMatch[1].trim());
-  } catch (err) {
-    return {
-      status: "invalid",
-      source: "self_reported",
-      format: "kt-delivery-v1",
-      error: `Invalid JSON in kt-delivery-v1 block: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
+function validateDeliveryObject(rawObj, matchedVia) {
   if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) {
     return {
       status: "invalid",
       source: "self_reported",
       format: "kt-delivery-v1",
+      matched_via: matchedVia,
       error: "kt-delivery-v1 block must be a JSON object.",
     };
   }
 
-  // Validate optional plan_revision
   let planRevision;
   if (rawObj.plan_revision !== undefined && rawObj.plan_revision !== null) {
     if (typeof rawObj.plan_revision !== "string" && typeof rawObj.plan_revision !== "number") {
@@ -829,30 +794,31 @@ function parseDeliveryBlock(finalMessage) {
         status: "invalid",
         source: "self_reported",
         format: "kt-delivery-v1",
+        matched_via: matchedVia,
         error: "`plan_revision` must be a string or number when provided.",
       };
     }
     planRevision = rawObj.plan_revision;
   }
 
-  // Validate changed_files
   const changedFiles = rawObj.changed_files === undefined ? [] : rawObj.changed_files;
   if (!Array.isArray(changedFiles) || !changedFiles.every((f) => typeof f === "string")) {
     return {
       status: "invalid",
       source: "self_reported",
       format: "kt-delivery-v1",
+      matched_via: matchedVia,
       error: "`changed_files` must be an array of file path strings.",
     };
   }
 
-  // Validate checks
   const rawChecks = rawObj.checks === undefined ? [] : rawObj.checks;
   if (!Array.isArray(rawChecks)) {
     return {
       status: "invalid",
       source: "self_reported",
       format: "kt-delivery-v1",
+      matched_via: matchedVia,
       error: "`checks` must be an array.",
     };
   }
@@ -864,6 +830,7 @@ function parseDeliveryBlock(finalMessage) {
         status: "invalid",
         source: "self_reported",
         format: "kt-delivery-v1",
+        matched_via: matchedVia,
         error: `checks[${i}] must be an object.`,
       };
     }
@@ -872,6 +839,7 @@ function parseDeliveryBlock(finalMessage) {
         status: "invalid",
         source: "self_reported",
         format: "kt-delivery-v1",
+        matched_via: matchedVia,
         error: `checks[${i}].status must be one of "passed", "failed", or "not_run".`,
       };
     }
@@ -880,6 +848,7 @@ function parseDeliveryBlock(finalMessage) {
         status: "invalid",
         source: "self_reported",
         format: "kt-delivery-v1",
+        matched_via: matchedVia,
         error: `checks[${i}].cmd must be a string when provided.`,
       };
     }
@@ -888,6 +857,7 @@ function parseDeliveryBlock(finalMessage) {
         status: "invalid",
         source: "self_reported",
         format: "kt-delivery-v1",
+        matched_via: matchedVia,
         error: `checks[${i}] with status "${c.status}" must include \`cmd\` or \`name\`.`,
       };
     }
@@ -898,13 +868,13 @@ function parseDeliveryBlock(finalMessage) {
     checks.push(normalizedCheck);
   }
 
-  // Validate blockers
   const blockers = rawObj.blockers === undefined ? [] : rawObj.blockers;
   if (!Array.isArray(blockers) || !blockers.every((b) => typeof b === "string")) {
     return {
       status: "invalid",
       source: "self_reported",
       format: "kt-delivery-v1",
+      matched_via: matchedVia,
       error: "`blockers` must be an array of strings.",
     };
   }
@@ -920,8 +890,97 @@ function parseDeliveryBlock(finalMessage) {
     status: "parsed",
     source: "self_reported",
     format: "kt-delivery-v1",
+    matched_via: matchedVia,
     data,
   };
+}
+
+function parseDeliveryBlock(finalMessage) {
+  if (!finalMessage || typeof finalMessage !== "string") {
+    return {
+      status: "missing",
+      source: "self_reported",
+      format: "kt-delivery-v1",
+    };
+  }
+
+  // 1. Standard fenced ```kt-delivery-v1 block always takes precedence (take last complete block)
+  const fenceRegex = /```kt-delivery-v1[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
+  let match = null;
+  let lastFence = null;
+  while ((match = fenceRegex.exec(finalMessage)) !== null) {
+    lastFence = match;
+  }
+
+  if (lastFence) {
+    let rawObj;
+    try {
+      rawObj = JSON.parse(lastFence[1].trim());
+    } catch (err) {
+      return {
+        status: "invalid",
+        source: "self_reported",
+        format: "kt-delivery-v1",
+        matched_via: "fence",
+        error: `Invalid JSON in kt-delivery-v1 block: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    return validateDeliveryObject(rawObj, "fence");
+  }
+
+  // 2. Narrow fallback: ONLY check a trailing complete ```json block (only whitespace allowed after)
+  const trailingJsonMatch = finalMessage.match(/```json[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t\r\n]*$/i);
+  if (!trailingJsonMatch) {
+    return {
+      status: "missing",
+      source: "self_reported",
+      format: "kt-delivery-v1",
+    };
+  }
+
+  let fallbackObj;
+  try {
+    fallbackObj = JSON.parse(trailingJsonMatch[1].trim());
+  } catch {
+    return {
+      status: "missing",
+      source: "self_reported",
+      format: "kt-delivery-v1",
+    };
+  }
+
+  if (!fallbackObj || typeof fallbackObj !== "object" || Array.isArray(fallbackObj)) {
+    return {
+      status: "missing",
+      source: "self_reported",
+      format: "kt-delivery-v1",
+    };
+  }
+
+  const typeExact = fallbackObj.type === "kt-delivery-v1";
+  const formatExact = fallbackObj.format === "kt-delivery-v1";
+  if (!typeExact && !formatExact) {
+    return {
+      status: "missing",
+      source: "self_reported",
+      format: "kt-delivery-v1",
+    };
+  }
+
+  if (
+    (typeExact && fallbackObj.format !== undefined && !formatExact) ||
+    (formatExact && fallbackObj.type !== undefined && !typeExact)
+  ) {
+    return {
+      status: "invalid",
+      source: "self_reported",
+      format: "kt-delivery-v1",
+      matched_via: "json_type_fallback",
+      error: "Conflicting `type` and `format` markers in trailing json block.",
+    };
+  }
+
+  return validateDeliveryObject(fallbackObj, "json_type_fallback");
 }
 
 function buildObservedSummary(parsed, targetTurn, workspaceStatusChanged) {
@@ -1117,6 +1176,7 @@ async function toolListThreads(args = {}) {
 
   const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
   const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 100);
+  const requireSessionFile = Boolean(args.require_session_file);
 
   let threads = readSessionIndex();
   if (query) {
@@ -1127,19 +1187,24 @@ async function toolListThreads(args = {}) {
     );
   }
 
-  const sliced = threads.slice(0, limit).map((t) => {
+  const enriched = [];
+  for (const t of threads) {
     const file = findSessionFile(t.id);
-    return {
+    const hasSession = Boolean(file);
+    if (requireSessionFile && !hasSession) continue;
+    enriched.push({
       thread_id: t.id,
       thread_name: t.thread_name,
       updated_at: t.updated_at,
       cwd: file ? readSessionCwd(file) : null,
-      has_session_file: Boolean(file),
-    };
-  });
+      has_session_file: hasSession,
+    });
+  }
+
+  const sliced = enriched.slice(0, limit);
 
   return {
-    total_matched: threads.length,
+    total_matched: enriched.length,
     returned: sliced.length,
     codex_exe: findCodexExe(),
     threads: sliced,
@@ -1246,6 +1311,28 @@ function assertIdempotentMatch(existing, threadInput, message, advisoryMode) {
   }
 }
 
+function normalizeWindowsAbsolutePath(inputPath) {
+  if (typeof inputPath !== "string" || !inputPath.trim()) {
+    throw new Error("`expected_cwd` must be a non-empty absolute path string.");
+  }
+  const trimmed = inputPath.trim();
+  const isDriveAbs = /^[a-zA-Z]:[\\/]/.test(trimmed);
+  const isUncAbs = /^(\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(trimmed);
+  if (!isDriveAbs && !isUncAbs) {
+    throw new Error(
+      `\`expected_cwd\` must be an absolute Windows path (drive or UNC), got "${trimmed}".`
+    );
+  }
+  let norm = path.win32.normalize(trimmed);
+  const root = path.win32.parse(norm).root;
+  if (norm.length > root.length) {
+    norm = norm.replace(/[\\]+$/, "");
+  } else if (isUncAbs && !norm.endsWith("\\")) {
+    norm = norm + "\\";
+  }
+  return norm.toLowerCase();
+}
+
 async function toolDispatch(args = {}) {
   migrateLegacyStateIfNeeded();
   pruneExpiredTerminalRecords();
@@ -1256,6 +1343,7 @@ async function toolDispatch(args = {}) {
     resume = false,
     advisory_mode = "implement",
     check_workspace_status = false,
+    expected_cwd,
   } = args;
 
   if (!thread || typeof thread !== "string") {
@@ -1273,7 +1361,7 @@ async function toolDispatch(args = {}) {
       ? args.request_id.trim()
       : generateRequestId();
 
-  // Fast idempotency check (rejects same request_id reused for a different task)
+  // Fast idempotency check first (replays return existing record without re-checking expected_cwd)
   const existingBefore = readRecordByRequestId(requestId);
   if (existingBefore) {
     assertIdempotentMatch(existingBefore, thread, message, advisory_mode);
@@ -1291,6 +1379,23 @@ async function toolDispatch(args = {}) {
   const sessionFile = findSessionFile(resolved.id);
   const baselineLine = countLines(sessionFile);
   const cwd = readSessionCwd(sessionFile);
+
+  // Pre-queue directory guardrail (runs before Phase 1 placeholder so rejected calls do not pollute request_id)
+  if (expected_cwd !== undefined && expected_cwd !== null && String(expected_cwd).trim() !== "") {
+    const expectedNorm = normalizeWindowsAbsolutePath(expected_cwd);
+    if (!cwd) {
+      throw new Error(
+        `Cannot verify expected_cwd ("${expected_cwd}") for thread ${resolved.id}: thread cwd is null or session log is unavailable.`
+      );
+    }
+    const actualNorm = normalizeWindowsAbsolutePath(cwd);
+    if (expectedNorm !== actualNorm) {
+      throw new Error(
+        `CWD mismatch for thread ${resolved.id}: expected "${expected_cwd}", but thread cwd is "${cwd}". Open or bind a Codex Desktop thread rooted at the target directory.`
+      );
+    }
+  }
+
   const taskTag = makeTaskTag(requestId);
 
   let workspaceSnapshotBefore = null;
@@ -1618,11 +1723,10 @@ async function toolResult(args = {}) {
 
   let snapshot = resolveTarget(args);
   while (
+    waitSeconds > 0 &&
     Date.now() < deadline &&
     snapshot.parsed.ok &&
-    (!snapshot.targetTurn ||
-      snapshot.targetTurn.status === "running" ||
-      snapshot.targetTurn.status === "waiting_approval")
+    (!snapshot.targetTurn || snapshot.targetTurn.status === "running")
   ) {
     if (
       snapshot.record &&
@@ -1636,6 +1740,7 @@ async function toolResult(args = {}) {
   }
 
   const { resolvedThread, record, parsed, targetTurn } = snapshot;
+  const hitWaitDeadline = waitSeconds > 0 && Date.now() >= deadline;
 
   // Optional workspace git status comparison (never attributes changes to a specific turn)
   let workspaceStatusChanged = "not_checked";
@@ -1663,6 +1768,11 @@ async function toolResult(args = {}) {
       status: record?.last_known_status || "unknown",
       observation_status: "degraded",
       observation_error: parsed.error,
+      elapsed_sec: secondsSince(record?.dispatched_at),
+      last_event_age_sec: secondsSince(record?.last_event_at),
+      latest_update:
+        record?.last_known_update ||
+        "Session log temporarily unavailable; retaining last known task status.",
       final_message: "",
       delivery: parseDeliveryBlock(""),
       observed: buildObservedSummary(parsed, null, workspaceStatusChanged),
@@ -1677,6 +1787,14 @@ async function toolResult(args = {}) {
           ? "dispatching"
           : "queued"
       : "idle";
+    const elapsed = record ? secondsSince(record.dispatched_at) : null;
+    const latestUpdate =
+      status === "delivery_unconfirmed"
+        ? "Delivery unconfirmed and no matching turn observed in session log."
+        : record
+          ? "Message is still queued and has not started a matching turn yet."
+          : "No turns found in this thread.";
+    const waitTimedOut = hitWaitDeadline && (status === "queued" || status === "dispatching");
     return {
       thread_id: resolvedThread.id,
       thread_name: resolvedThread.thread_name,
@@ -1692,15 +1810,13 @@ async function toolResult(args = {}) {
       cwd: parsed.cwd,
       status,
       observation_status: "ok",
+      ...(elapsed !== null ? { elapsed_sec: elapsed, last_event_age_sec: elapsed } : {}),
+      latest_update: latestUpdate,
+      ...(waitTimedOut ? { wait_timed_out: true } : {}),
       final_message: "",
       delivery: parseDeliveryBlock(""),
       observed: buildObservedSummary(parsed, null, workspaceStatusChanged),
-      note:
-        status === "delivery_unconfirmed"
-          ? "Delivery unconfirmed and no matching turn observed in session log."
-          : record
-            ? "Message is still queued and has not started a matching turn yet."
-            : "No turns found in this thread.",
+      note: latestUpdate,
     };
   }
 
@@ -1714,6 +1830,14 @@ async function toolResult(args = {}) {
     finalMessage = finalMessage.slice(0, maxChars) + "\n...[truncated]";
     truncated = true;
   }
+
+  const isNonTerminal = !TERMINAL_STATUSES.has(targetTurn.status);
+  const elapsedSec =
+    targetTurn.duration_ms != null
+      ? Math.round(targetTurn.duration_ms / 1000)
+      : secondsSince(targetTurn.started_at || record?.dispatched_at);
+  const lastEventAgeSec = secondsSince(targetTurn.last_event_at);
+  const waitTimedOut = hitWaitDeadline && targetTurn.status === "running";
 
   const response = {
     thread_id: resolvedThread.id,
@@ -1733,6 +1857,14 @@ async function toolResult(args = {}) {
     started_at: targetTurn.started_at,
     completed_at: targetTurn.completed_at,
     duration_ms: targetTurn.duration_ms,
+    ...(isNonTerminal
+      ? {
+          elapsed_sec: elapsedSec,
+          last_event_age_sec: lastEventAgeSec,
+          latest_update: summarizeTurnProgress(targetTurn).slice(0, 300),
+        }
+      : {}),
+    ...(waitTimedOut ? { wait_timed_out: true } : {}),
     final_message: finalMessage,
     delivery,
     observed,
@@ -1772,6 +1904,11 @@ const TOOLS = [
           minimum: 1,
           maximum: 100,
         },
+        require_session_file: {
+          type: "boolean",
+          description:
+            "Optional: when true, filter out threads without a readable local session log BEFORE applying limit (recommended for initial binding).",
+        },
       },
       additionalProperties: false,
     },
@@ -1807,10 +1944,15 @@ const TOOLS = [
           description:
             "Optional: snapshot `git status --porcelain` before dispatch and compare on codex_result (reports 'not_checked' | 'unchanged' | 'changed'). Default false.",
         },
+        expected_cwd: {
+          type: "string",
+          description:
+            "Optional: absolute Windows path (drive or UNC). On new dispatches, strictly verified against the thread's cwd before queueing; mismatches or missing cwd are rejected without consuming request_id. Not re-checked on idempotent replays.",
+        },
         resume: {
           type: "boolean",
           description:
-            "Optional: pass --resume to attempt waking an inactive thread on the local daemon (default false).",
+            "Optional: pass --resume to attempt waking an inactive thread on the local daemon (default false). Note: on Microsoft Store Codex Desktop, resume=true may emit a local daemon warning; if warned, inspect the original request_id rather than re-dispatching.",
         },
       },
       required: ["thread", "message"],
@@ -1870,7 +2012,7 @@ const TOOLS = [
         wait_seconds: {
           type: "integer",
           description:
-            "Optional seconds to wait for completion before returning current status (default 0, max 300).",
+            "Optional seconds to wait for completion before returning current status (default 0, max 300). Recommended 60-120 (default 90) for Antigravity clients whose MCP tool timeout is ~180s. Returns early on waiting_approval, degraded observation, or delivery_unconfirmed.",
           minimum: 0,
           maximum: 300,
         },
