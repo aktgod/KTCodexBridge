@@ -10,7 +10,7 @@ description: 仅当用户明确点名与 Codex（或 ChatGPT 桌面端）协作�
 - **体量分流**：几行小修或查文件默认本地直接完成；但只要用户明确要求跨端执行（如指定审计、第二意见或派给 Codex），即按指令派发。
 
 ## 2. 绑定与派发
-- **UUID 绑定与目录护栏**：首次调用 `codex_list_threads(require_session_file: true)` 核对 `cwd` 与 `thread_id`，之后派发一律传 `thread_id`（UUID），并在新派发时传 `expected_cwd`（严格比对线程根目录，避免跨目录错位；默认不传 `resume: true`，避免微软商店版 local daemon 警告）。协作项目优先直接在 Git 仓库根目录开发，便于 `git diff` 逐行验收；非 Git 目录则用文件清单 + 编译/测试夹具验收。
+- **UUID 绑定与目录护栏**：首次调用 `codex_list_threads(require_session_file: true)` 核对 `cwd` 与 `thread_id`，之后派发一律传 `thread_id`（UUID），并在新派发时用任务预期目录填 `expected_cwd`（严格比对线程根目录，避免跨目录错位；默认不传 `resume: true`，避免微软商店版 local daemon 警告）。协作项目优先直接在 Git 仓库根目录开发，便于 `git diff` 逐行验收；非 Git 目录则用文件清单 + 编译/测试夹具验收。
 - **幂等与冻结**：
   - 每次新任务生成唯一 `request_id`；超时重试必须**冻结原 `request_id`、原载荷与规格版本**。
   - 桥接幂等校验比对 `thread`、去首尾空白的 `message` 与 `advisory_mode`（修改 `resume` 或 `check_workspace_status` 不会重新入队）。遇 `Idempotency conflict` 先核对原请求，**严禁随手换新 ID 绕过**。
@@ -32,7 +32,7 @@ description: 仅当用户明确点名与 Codex（或 ChatGPT 桌面端）协作�
 ## 4. 状态监控、异常处置与接管
 - **统一恢复键**：`codex_dispatch` 遇 CLI 失败可能返回 MCP `isError`，回执不匹配可能返回 `ok: false` + `pending:<request_id>`；**所有未确认场景统一用原 `request_id` 调 `codex_status` / `codex_result`**。
 - **长任务与分段等待**：优先按自然验收点拆成 2～5 分钟的聚焦批次（但不为拆而拆）；Antigravity 侧调用 `codex_result` 固定用 `wait_seconds: 90`（严禁超过 `120`，防止撞 180s MCP 客户端超时），若返回 `wait_timed_out: true` 则结合附带的 `latest_update` 继续下一段等待。
-- **沉默不作重派依据**：`queued` 仅表示已入队；`delivery_unconfirmed`、`observation_status: "degraded"` 或 45 秒无新事件时保留最近状态继续复查（`codex_result` 在 `waiting_approval`、`delivery_unconfirmed` 或 `observation_status: "degraded"` 时会立即提前返回；尚未认领的 `queued` 会继续等待至预算耗尽）。
+- **沉默不作重派依据**：`queued` 仅表示已入队；`delivery_unconfirmed`、`observation_status: "degraded"` 或 45 秒无新事件时保留最近状态继续复查（`codex_result` 在 `waiting_approval`、`delivery_unconfirmed` 或 `observation_status: "degraded"` 时会立即提前返回；尚未认领的 `queued` 会继续等待，直到状态变化或预算耗尽）。
 - **审批与中止**：`waiting_approval` 立即提醒用户去右侧审阅点击；用户拒绝审批或 `aborted` / `failed` 时，读取 `abort_reason` / `error_detail` 向用户汇报，**拒批后不得自动重派**。
 - **单边额度耗尽 / 接管清单（桥接无额度查询与取消接口）**：
   1. 另行确认原端已彻底停止；
@@ -41,7 +41,7 @@ description: 仅当用户明确点名与 Codex（或 ChatGPT 桌面端）协作�
 
 ## 5. 验收与返工熔断
 - **硬核验收清单**：`delivery` 是 Codex 自报，`observed` 仅是日志摘要（未匹配回合时计数为 0、`file_edits_observed` 为 `unknown`），`workspace_status_changed: "unchanged"` 只表示 Git 状态条目未变——**三者均不能单独替代验收**。收尾必须逐项核对：
-  1. Git 仓库核对实际 `git diff`（含暂存、未暂存与新增文件，防越界或误归因并行改动）；非 Git 目录核对文件清单与编译/测试夹具结果；
+  1. Git 仓库核对暂存差异、未暂存差异和未跟踪文件的内容，防止越界或误归因并行改动；非 Git 目录比较派发前后的文件基线，并核对编译/测试夹具结果；
   2. 必跑检查结果（`not_run` 或 `failed` 保留为待验收）；
   3. 未决 `blockers`。
 - **返工熔断**：同一任务最多自动返工 **2 次**（按任务累计，换新 `request_id` 不重置）；第 2 次仍未通过、或验收标准不清/权限受阻时立即停止，汇总差异、失败检查与待决事项交由用户拍板。

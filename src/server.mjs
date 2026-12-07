@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * KTCodexBridge MCP Server (v1.1.1, zero-dependency Node.js ESM)
+ * KTCodexBridge MCP Server (v1.1.2, zero-dependency Node.js ESM)
  * Bridges Antigravity (Gemini) with Windows ChatGPT/Codex Desktop App.
  *
  * Dispatch channel : bundled `codex.exe queue --thread <uuid> --message <text>`
@@ -26,7 +26,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-desktop";
-const SERVER_VERSION = "1.1.1";
+const SERVER_VERSION = "1.1.2";
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 const SESSIONS_DIR = path.join(CODEX_HOME, "sessions");
@@ -396,9 +396,9 @@ function readSessionIndex() {
   );
 }
 
-function buildSessionFileIndex() {
+function buildSessionFileIndex(threadIds) {
   const index = new Map(); // threadId -> { full, mtimeMs }
-  if (!fs.existsSync(SESSIONS_DIR)) return index;
+  if (threadIds.size === 0 || !fs.existsSync(SESSIONS_DIR)) return index;
 
   function walk(dir) {
     let entries;
@@ -411,10 +411,10 @@ function buildSessionFileIndex() {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full);
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        const m = entry.name.match(/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
-        if (!m) continue;
-        const tid = m[1].toLowerCase();
+      } else if (entry.isFile()) {
+        const match = entry.name.match(/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})\.jsonl$/i);
+        const tid = match?.[1].toLowerCase();
+        if (!threadIds.has(tid)) continue;
         try {
           const stat = fs.statSync(full);
           const prev = index.get(tid);
@@ -433,35 +433,9 @@ function buildSessionFileIndex() {
 }
 
 function findSessionFile(threadId) {
-  if (!threadId || !fs.existsSync(SESSIONS_DIR)) return null;
-  const suffix = `-${threadId}.jsonl`;
-  const matches = [];
-
-  function walk(dir) {
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else if (entry.isFile() && entry.name.endsWith(suffix)) {
-        try {
-          const stat = fs.statSync(full);
-          matches.push({ full, mtimeMs: stat.mtimeMs });
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-
-  walk(SESSIONS_DIR);
-  matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return matches.length > 0 ? matches[0].full : null;
+  if (!threadId) return null;
+  const id = threadId.toLowerCase();
+  return buildSessionFileIndex(new Set([id])).get(id)?.full ?? null;
 }
 
 function readSessionCwd(filePath) {
@@ -888,7 +862,9 @@ function validateDeliveryObject(rawObj, matchedVia) {
         error: `checks[${i}].cmd must be a string when provided.`,
       };
     }
-    if (c.status !== "not_run" && (!c.cmd || !c.cmd.trim()) && !c.name) {
+    const name = typeof c.name === "string" ? c.name.trim() : "";
+    const cmd = c.cmd?.trim();
+    if (c.status !== "not_run" && !cmd && !name) {
       return {
         status: "invalid",
         source: "self_reported",
@@ -898,8 +874,8 @@ function validateDeliveryObject(rawObj, matchedVia) {
       };
     }
     const normalizedCheck = { status: c.status };
-    if (typeof c.name === "string" && c.name.trim()) normalizedCheck.name = c.name.trim();
-    if (typeof c.cmd === "string" && c.cmd.trim()) normalizedCheck.cmd = c.cmd.trim();
+    if (name) normalizedCheck.name = name;
+    if (cmd) normalizedCheck.cmd = cmd;
     if (typeof c.summary === "string" && c.summary.trim()) normalizedCheck.summary = c.summary.trim();
     checks.push(normalizedCheck);
   }
@@ -934,32 +910,26 @@ function validateDeliveryObject(rawObj, matchedVia) {
 function extractFencedBlocks(text) {
   const blocks = [];
   const lines = text.split(/\r?\n/);
-  let inBlock = false;
-  let lang = "";
-  let contentLines = [];
+  let fence = null;
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!inBlock) {
-      const openMatch = line.match(/^[ ]{0,3}```([^\s`]*)[ \t]*$/);
-      if (openMatch) {
-        inBlock = true;
-        lang = (openMatch[1] || "").trim().toLowerCase();
-        contentLines = [];
+    const match = lines[i].match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!match) continue;
+    const [, marker, suffix] = match;
+    if (fence) {
+      if (marker[0] === fence.marker[0] && marker.length >= fence.marker.length && !suffix.trim()) {
+        // Tilde fences provide Markdown context but are not delivery blocks.
+        if (fence.marker[0] === "`") {
+          blocks.push({
+            lang: fence.lang,
+            content: lines.slice(fence.start + 1, i).join("\n"),
+            endLine: i,
+          });
+        }
+        fence = null;
       }
-    } else {
-      if (/^[ ]{0,3}```[ \t]*$/.test(line)) {
-        blocks.push({
-          lang,
-          content: contentLines.join("\n"),
-          endLine: i,
-        });
-        inBlock = false;
-        lang = "";
-        contentLines = [];
-      } else {
-        contentLines.push(line);
-      }
+    } else if (marker[0] !== "`" || !suffix.includes("`")) {
+      fence = { marker, lang: suffix.trim().toLowerCase(), start: i };
     }
   }
 
@@ -1277,29 +1247,26 @@ async function toolListThreads(args = {}) {
     );
   }
 
-  // Single O(files) scan of sessions directory; only read cwd for the top `limit` returned threads
-  const fileIndex = buildSessionFileIndex();
-  let totalMatched = 0;
-  const sliced = [];
+  // Only stat logs for candidate threads. Filtering needs all candidates to report total_matched.
+  const candidates = requireSessionFile ? threads : threads.slice(0, limit);
+  const fileIndex = buildSessionFileIndex(new Set(candidates.map((t) => t.id.toLowerCase())));
+  const matched = requireSessionFile
+    ? candidates.filter((t) => fileIndex.has(t.id.toLowerCase()))
+    : candidates;
 
-  for (const t of threads) {
-    const entry = fileIndex.get(String(t.id).toLowerCase()) || null;
-    const hasSession = Boolean(entry);
-    if (requireSessionFile && !hasSession) continue;
-    totalMatched += 1;
-    if (sliced.length < limit) {
-      sliced.push({
-        thread_id: t.id,
-        thread_name: t.thread_name,
-        updated_at: t.updated_at,
-        cwd: entry ? readSessionCwd(entry.full) : null,
-        has_session_file: hasSession,
-      });
-    }
-  }
+  const sliced = matched.slice(0, limit).map((t) => {
+    const file = fileIndex.get(t.id.toLowerCase())?.full;
+    return {
+      thread_id: t.id,
+      thread_name: t.thread_name,
+      updated_at: t.updated_at,
+      cwd: file ? readSessionCwd(file) : null,
+      has_session_file: Boolean(file),
+    };
+  });
 
   return {
-    total_matched: totalMatched,
+    total_matched: requireSessionFile ? matched.length : threads.length,
     returned: sliced.length,
     codex_exe: findCodexExe(),
     threads: sliced,
@@ -1699,6 +1666,38 @@ async function toolDispatch(args = {}) {
   };
 }
 
+function summarizeProgress(record, parsed, targetTurn, status) {
+  if (!parsed.ok) {
+    return {
+      elapsed_sec: secondsSince(record?.dispatched_at),
+      last_event_age_sec: secondsSince(record?.last_event_at),
+      latest_update:
+        record?.last_known_update ||
+        "Session log temporarily unavailable; retaining last known task status.",
+    };
+  }
+
+  if (targetTurn) {
+    return {
+      elapsed_sec:
+        targetTurn.duration_ms != null
+          ? Math.round(targetTurn.duration_ms / 1000)
+          : secondsSince(targetTurn.started_at || record?.dispatched_at),
+      last_event_age_sec: secondsSince(targetTurn.last_event_at),
+      latest_update: summarizeTurnProgress(targetTurn).slice(0, 300),
+    };
+  }
+
+  const elapsed = secondsSince(record?.dispatched_at);
+  const latestUpdate = {
+    dispatching: "Dispatching message to Codex Desktop queue.",
+    delivery_unconfirmed: "Delivery unconfirmed and no matching turn observed in session log yet.",
+    queued: "Message queued; waiting for Codex Desktop to start the matching turn.",
+    idle: "No turns recorded in this thread yet.",
+  }[status];
+  return { elapsed_sec: elapsed, last_event_age_sec: elapsed, latest_update: latestUpdate };
+}
+
 async function toolStatus(args = {}) {
   const { resolvedThread, record, parsed, targetTurn } = resolveTarget(args);
 
@@ -1719,23 +1718,19 @@ async function toolStatus(args = {}) {
       status: fallbackStatus,
       observation_status: "degraded",
       observation_error: parsed.error,
-      elapsed_sec: secondsSince(record?.dispatched_at),
-      last_event_age_sec: secondsSince(record?.last_event_at),
-      latest_update:
-        record?.last_known_update ||
-        "Session log temporarily unavailable; retaining last known task status.",
+      ...summarizeProgress(record, parsed, targetTurn),
     };
   }
 
   if (!targetTurn) {
     if (record) {
-      const elapsed = secondsSince(record.dispatched_at);
       const status =
         record.delivery_state === "dispatching"
           ? "dispatching"
           : record.delivery_state === "unconfirmed"
             ? "delivery_unconfirmed"
             : "queued";
+      const progress = summarizeProgress(record, parsed, targetTurn, status);
       return {
         thread_id: resolvedThread.id,
         thread_name: resolvedThread.thread_name,
@@ -1747,14 +1742,9 @@ async function toolStatus(args = {}) {
         cwd: parsed.cwd,
         status,
         observation_status: "ok",
-        elapsed_sec: elapsed,
-        last_event_age_sec: elapsed,
+        ...progress,
         step_count: 0,
-        latest_update:
-          status === "delivery_unconfirmed"
-            ? "Delivery unconfirmed and no matching turn observed in session log yet."
-            : "Message queued; waiting for Codex Desktop to start the matching turn.",
-        ...(status === "queued" && elapsed !== null && elapsed >= 20
+        ...(status === "queued" && progress.elapsed_sec !== null && progress.elapsed_sec >= 20
           ? {
               note: "Still queued after 20s. Ensure the thread is active in Codex Desktop.",
             }
@@ -1768,16 +1758,11 @@ async function toolStatus(args = {}) {
       cwd: parsed.cwd,
       status: "idle",
       observation_status: "ok",
-      latest_update: "No turns recorded in this thread yet.",
+      ...summarizeProgress(record, parsed, targetTurn, "idle"),
     };
   }
 
-  const elapsedSec =
-    targetTurn.duration_ms != null
-      ? Math.round(targetTurn.duration_ms / 1000)
-      : secondsSince(targetTurn.started_at || record?.dispatched_at);
-  const lastEventAgeSec = secondsSince(targetTurn.last_event_at);
-  const latestUpdate = summarizeTurnProgress(targetTurn);
+  const progress = summarizeProgress(record, parsed, targetTurn);
 
   const result = {
     thread_id: resolvedThread.id,
@@ -1794,18 +1779,16 @@ async function toolStatus(args = {}) {
     cwd: parsed.cwd,
     status: targetTurn.status,
     observation_status: "ok",
-    elapsed_sec: elapsedSec,
-    last_event_age_sec: lastEventAgeSec,
+    ...progress,
     step_count: targetTurn.seen_tool_keys.size,
-    latest_update: latestUpdate.slice(0, 300),
   };
 
   if (
     targetTurn.status === "running" &&
-    lastEventAgeSec !== null &&
-    lastEventAgeSec >= STALL_NOTICE_SEC
+    progress.last_event_age_sec !== null &&
+    progress.last_event_age_sec >= STALL_NOTICE_SEC
   ) {
-    result.note = `No new session events for ${lastEventAgeSec}s (>=${STALL_NOTICE_SEC}s). Last progress preserved above.`;
+    result.note = `No new session events for ${progress.last_event_age_sec}s (>=${STALL_NOTICE_SEC}s). Last progress preserved above.`;
   }
 
   return result;
@@ -1815,12 +1798,12 @@ async function toolResult(args = {}) {
   const waitSeconds = Math.min(Math.max(Number(args.wait_seconds) || 0, 0), 300);
   const maxChars = Math.min(Math.max(Number(args.max_chars) || 12000, 500), 50000);
   const includeTrace = Boolean(args.include_trace);
-  const deadline = Date.now() + waitSeconds * 1000;
+  const deadline = performance.now() + waitSeconds * 1000;
 
   let snapshot = resolveTarget(args);
   while (
     waitSeconds > 0 &&
-    Date.now() < deadline &&
+    performance.now() < deadline &&
     snapshot.parsed.ok &&
     (!snapshot.targetTurn || snapshot.targetTurn.status === "running")
   ) {
@@ -1831,12 +1814,12 @@ async function toolResult(args = {}) {
     ) {
       break;
     }
-    await sleep(1000);
+    await sleep(Math.max(0, Math.min(1000, deadline - performance.now())));
     snapshot = resolveTarget(args);
   }
 
   const { resolvedThread, record, parsed, targetTurn } = snapshot;
-  const hitWaitDeadline = waitSeconds > 0 && Date.now() >= deadline;
+  const hitWaitDeadline = waitSeconds > 0 && performance.now() >= deadline;
 
   // Optional workspace git status comparison (never attributes changes to a specific turn)
   let workspaceStatusChanged = "not_checked";
@@ -1864,11 +1847,7 @@ async function toolResult(args = {}) {
       status: record?.last_known_status || "unknown",
       observation_status: "degraded",
       observation_error: parsed.error,
-      elapsed_sec: secondsSince(record?.dispatched_at),
-      last_event_age_sec: secondsSince(record?.last_event_at),
-      latest_update:
-        record?.last_known_update ||
-        "Session log temporarily unavailable; retaining last known task status.",
+      ...summarizeProgress(record, parsed, targetTurn),
       final_message: "",
       delivery: parseDeliveryBlock(""),
       observed: buildObservedSummary(parsed, null, workspaceStatusChanged),
@@ -1883,13 +1862,7 @@ async function toolResult(args = {}) {
           ? "dispatching"
           : "queued"
       : "idle";
-    const elapsed = record ? secondsSince(record.dispatched_at) : null;
-    const latestUpdate =
-      status === "delivery_unconfirmed"
-        ? "Delivery unconfirmed and no matching turn observed in session log."
-        : record
-          ? "Message is still queued and has not started a matching turn yet."
-          : "No turns found in this thread.";
+    const progress = summarizeProgress(record, parsed, targetTurn, status);
     const waitTimedOut = hitWaitDeadline && status === "queued";
     return {
       thread_id: resolvedThread.id,
@@ -1906,13 +1879,12 @@ async function toolResult(args = {}) {
       cwd: parsed.cwd,
       status,
       observation_status: "ok",
-      ...(elapsed !== null ? { elapsed_sec: elapsed, last_event_age_sec: elapsed } : {}),
-      latest_update: latestUpdate,
+      ...progress,
       ...(waitTimedOut ? { wait_timed_out: true } : {}),
       final_message: "",
       delivery: parseDeliveryBlock(""),
       observed: buildObservedSummary(parsed, null, workspaceStatusChanged),
-      note: latestUpdate,
+      note: progress.latest_update,
     };
   }
 
@@ -1928,11 +1900,6 @@ async function toolResult(args = {}) {
   }
 
   const isNonTerminal = !TERMINAL_STATUSES.has(targetTurn.status);
-  const elapsedSec =
-    targetTurn.duration_ms != null
-      ? Math.round(targetTurn.duration_ms / 1000)
-      : secondsSince(targetTurn.started_at || record?.dispatched_at);
-  const lastEventAgeSec = secondsSince(targetTurn.last_event_at);
   const waitTimedOut = hitWaitDeadline && targetTurn.status === "running";
 
   const response = {
@@ -1953,13 +1920,7 @@ async function toolResult(args = {}) {
     started_at: targetTurn.started_at,
     completed_at: targetTurn.completed_at,
     duration_ms: targetTurn.duration_ms,
-    ...(isNonTerminal
-      ? {
-          elapsed_sec: elapsedSec,
-          last_event_age_sec: lastEventAgeSec,
-          latest_update: summarizeTurnProgress(targetTurn).slice(0, 300),
-        }
-      : {}),
+    ...(isNonTerminal ? summarizeProgress(record, parsed, targetTurn) : {}),
     ...(waitTimedOut ? { wait_timed_out: true } : {}),
     final_message: finalMessage,
     delivery,
@@ -2003,7 +1964,7 @@ const TOOLS = [
         require_session_file: {
           type: "boolean",
           description:
-            "Optional: when true, filter out threads without a readable local session log BEFORE applying limit (recommended for initial binding).",
+            "Optional: when true, filter out threads without a local session file BEFORE applying limit (recommended for initial binding). A matching file can still have an unknown cwd.",
         },
       },
       additionalProperties: false,

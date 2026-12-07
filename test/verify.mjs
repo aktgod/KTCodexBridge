@@ -18,7 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.resolve(__dirname, "..", "src", "server.mjs");
@@ -116,8 +116,8 @@ function readLastMockArgs() {
 }
 
 class McpClient {
-  constructor(extraEnv = {}) {
-    this.proc = spawn("node", [SERVER_PATH], {
+  constructor(extraEnv = {}, nodeArgs = []) {
+    this.proc = spawn("node", [...nodeArgs, SERVER_PATH], {
       stdio: ["pipe", "pipe", "pipe"],
       env: {
         ...process.env,
@@ -269,11 +269,11 @@ async function run() {
 
     client = new McpClient();
     const init = await client.request("initialize", { protocolVersion: "2024-11-05" });
-    assert.equal(init.result.serverInfo.version, "1.1.1");
+    assert.equal(init.result.serverInfo.version, "1.1.2");
 
     const listed = await client.callTool("codex_list_threads", { limit: 10 });
     assert.equal(listed.threads.length, 2);
-    console.log("[PASS] 0. Handshake (v1.1.1) & codex_list_threads");
+    console.log("[PASS] 0. Handshake (v1.1.2) & codex_list_threads");
 
     // Verify migration finished cleanly and retired legacy file
     assert.equal(fs.existsSync(legacyStatePath), false, "Legacy state.json should be renamed to .migrated");
@@ -815,7 +815,7 @@ process.exit(1);
       },
     });
     const doctor = JSON.parse(doctorRaw);
-    assert.equal(doctor.version, "1.1.1");
+    assert.equal(doctor.version, "1.1.2");
     assert.equal(doctor.redacted, true);
     assert.ok(doctor.checks.environment);
     assert.ok(doctor.checks.queue_capability);
@@ -956,7 +956,44 @@ process.exit(1);
       turn_id: "turn_v11_inline_backticks",
     });
     assert.equal(rInlineBackticks.delivery.status, "missing", "Inline ```json must NOT be parsed as fenced block");
-    console.log("[PASS] 11. v1.1.1 kt-delivery-v1 narrow json fallback, multi-block, & inline fence guard");
+    const backticks = "```";
+    const trailingDelivery = [backticks + "json", '{"type":"kt-delivery-v1","plan_revision":"actual"}', backticks];
+    const deliveryCases = [
+      ...["````", "~~~"].map((outer) => ({
+        message: [
+          outer + "markdown example",
+          backticks + "kt-delivery-v1",
+          '{"plan_revision":"example"}',
+          backticks,
+          outer,
+          ...trailingDelivery,
+        ].join("\n"),
+        status: "parsed",
+      })),
+      ...["   ", true].map((name) => ({
+        message: [
+          backticks + "kt-delivery-v1",
+          JSON.stringify({ checks: [{ status: "passed", name, cmd: " " }] }),
+          backticks,
+        ].join("\n"),
+        status: "invalid",
+      })),
+    ];
+    for (const [i, fixture] of deliveryCases.entries()) {
+      const turnId = "turn_delivery_boundary_" + i;
+      appendEvents(SESSION_GIT, [{
+        timestamp: new Date().toISOString(),
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: turnId, last_agent_message: fixture.message },
+      }]);
+      const result = await client.callTool("codex_result", { thread: THREAD_GIT, turn_id: turnId });
+      assert.equal(result.delivery.status, fixture.status);
+      if (fixture.status === "parsed") {
+        assert.equal(result.delivery.data.plan_revision, "actual");
+        assert.equal(result.delivery.matched_via, "json_type_fallback");
+      }
+    }
+    console.log("[PASS] 11. Delivery fallback, nested examples, and check validation");
 
     // -----------------------------------------------------------------------
     // Suite 12 (v1.1.0): expected_cwd pre-queue guardrail & idempotency interaction
@@ -972,6 +1009,7 @@ process.exit(1);
       "utf8"
     );
 
+    const callsBeforeGuardRejections = readMockCalls();
     // Mismatched expected_cwd must reject BEFORE Phase 1 without polluting request_id
     await assert.rejects(
       () =>
@@ -1029,11 +1067,13 @@ process.exit(1);
       assert.equal(fs.existsSync(path.join(stateDir, "req_cwd_guard_1.json")), false);
     }
 
+    assert.equal(readMockCalls(), callsBeforeGuardRejections, "Rejected directory guards must not invoke the CLI");
+
     // Drive root & UNC root normalization checks
-    const THREAD_DRIVE_ROOT = "01a24f00-0000-7000-8000-000000000091";
+    const THREAD_DRIVE_ROOT = "01a24f00-0000-7000-8000-0000000000a1";
     const THREAD_UNC_ROOT = "01a24f00-0000-7000-8000-000000000092";
     fs.writeFileSync(
-      path.join(sessionsDir, `rollout-2026-12-07T14-06-00-${THREAD_DRIVE_ROOT}.jsonl`),
+      path.join(sessionsDir, `rollout-2026-12-07T14-06-00-${THREAD_DRIVE_ROOT.toUpperCase()}.jsonl`),
       JSON.stringify({ timestamp: "2026-12-07T06:06:00.000Z", ordinal: 1, type: "session_meta", payload: { id: THREAD_DRIVE_ROOT, cwd: "E:\\" } }) + "\n",
       "utf8"
     );
@@ -1057,6 +1097,11 @@ process.exit(1);
       expected_cwd: "e:/",
     });
     assert.equal(dDriveOk.ok, true);
+    const driveListed = await client.callTool("codex_list_threads", {
+      query: THREAD_DRIVE_ROOT,
+      require_session_file: true,
+    });
+    assert.equal(driveListed.threads[0].cwd, "E:\\");
     const dUncOk = await client.callTool("codex_dispatch", {
       thread: THREAD_UNC_ROOT,
       message: "UNC根匹配",
@@ -1099,7 +1144,31 @@ process.exit(1);
     assert.equal(listFilteredTop1.threads.length, 1, "Must filter BEFORE limit, not return empty");
     assert.equal(listFilteredTop1.threads[0].has_session_file, true);
     assert.notEqual(listFilteredTop1.threads[0].thread_id, THREAD_NO_LOG);
-    console.log("[PASS] 13. v1.1.0 require_session_file filters before limit");
+    const statTrace = path.join(tmpRoot, "session-stat-trace.txt");
+    const statProbe = path.join(tmpRoot, "session-stat-probe.mjs");
+    fs.writeFileSync(statTrace, "");
+    fs.writeFileSync(statProbe, `
+import fs from "node:fs";
+import path from "node:path";
+const sessions = path.join(process.env.CODEX_HOME, "sessions") + path.sep;
+const originalStat = fs.statSync;
+fs.statSync = function (file, ...args) {
+  if (typeof file === "string" && file.startsWith(sessions) && file.endsWith(".jsonl")) {
+    fs.appendFileSync(${JSON.stringify(statTrace)}, file + "\\n");
+  }
+  return originalStat.call(fs, file, ...args);
+};
+`);
+    const probe = new McpClient({}, ["--import", pathToFileURL(statProbe).href]);
+    try {
+      // The newest thread has no file, so unfiltered top 1 needs no log stat at all.
+      const top = await probe.callTool("codex_list_threads", { limit: 1 });
+      assert.equal(top.threads[0].thread_id, THREAD_NO_LOG);
+      assert.equal(fs.readFileSync(statTrace, "utf8"), "", "Unfiltered top 1 must not stat other threads' logs");
+    } finally {
+      await probe.close();
+    }
+    console.log("[PASS] 13. Session filtering precedes limit and small unfiltered requests skip unrelated stats");
 
     // -----------------------------------------------------------------------
     // Suite 14 (v1.1.0): codex_result early return on waiting_approval & wait_timed_out bounds
@@ -1216,7 +1285,7 @@ process.exit(1);
     assert.equal(rDispatchingWait.status, "dispatching");
     assert.equal(rDispatchingWait.wait_timed_out, undefined, "dispatching must NOT set wait_timed_out");
 
-    // Transition during wait: running -> completed mid-wait must return completed without wait_timed_out
+    // A completion first observed on the deadline poll takes precedence over the timeout flag.
     appendEvents(SESSION_GIT, [
       {
         timestamp: new Date().toISOString(),
@@ -1244,16 +1313,18 @@ process.exit(1);
         },
       ]);
     }, 500);
+    const completeStartedAt = performance.now();
     const rMidComplete = await client.callTool("codex_result", {
       thread: THREAD_GIT,
       turn_id: "turn_v11_mid_complete",
-      wait_seconds: 5,
+      wait_seconds: 1,
     });
+    assert.ok(performance.now() - completeStartedAt >= 900, "Completion should be observed on the deadline poll");
     assert.equal(rMidComplete.status, "completed");
     assert.equal(rMidComplete.wait_timed_out, undefined);
     assert.equal(rMidComplete.final_message, "等待期间顺利完成。");
 
-    // Transition during wait: running -> waiting_approval mid-wait must return early without wait_timed_out
+    // An approval first observed on the deadline poll also takes precedence over the timeout flag.
     appendEvents(SESSION_GIT, [
       {
         timestamp: new Date().toISOString(),
@@ -1284,12 +1355,12 @@ process.exit(1);
     const rMidApproval = await client.callTool("codex_result", {
       thread: THREAD_GIT,
       turn_id: "turn_v11_mid_approval",
-      wait_seconds: 5,
+      wait_seconds: 1,
     });
     const midAppMs = Date.now() - tMidApp;
     assert.equal(rMidApproval.status, "waiting_approval");
     assert.equal(rMidApproval.wait_timed_out, undefined);
-    assert.ok(midAppMs < 3000, `Expected early return on mid-wait waiting_approval, took ${midAppMs}ms`);
+    assert.ok(midAppMs >= 900, "Approval should be observed on the deadline poll");
     console.log("[PASS] 14. v1.1.1 codex_result early return, mid-wait transitions, & wait_timed_out bounds");
 
     console.log("\nALL 15 VERIFICATION SUITES (0..14) PASSED!");

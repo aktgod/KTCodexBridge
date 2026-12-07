@@ -1,6 +1,6 @@
 {
   "name": "kt-codex-bridge",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Zero-dependency MCP bridge connecting Antigravity (Gemini) with Windows ChatGPT/Codex Desktop App.",
   "type": "module",
   "main": "src/server.mjs",

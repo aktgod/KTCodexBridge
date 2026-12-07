@@ -122,10 +122,10 @@ The skill is **mention-triggered only**—it activates only when you explicitly 
 
 | Tool | Purpose |
 | :--- | :--- |
-| `codex_list_threads` | List recent Codex Desktop threads (`thread_id`, `thread_name`, `cwd`, `updated_at`). Supports `require_session_file: true` (filters before `limit`) for initial binding. |
+| `codex_list_threads` | List recent Codex Desktop threads (`thread_id`, `thread_name`, `cwd`, `updated_at`). Supports `require_session_file: true` (filters by local session file before `limit`) for initial binding; verify the returned `cwd`. |
 | `codex_dispatch` | Queue a task to a thread UUID (`request_id` idempotency + conflict detection, optional pre-queue `expected_cwd` guardrail, `[kt-task:<request_id>]` anti-cross-talk tag, `advisory_mode: "implement" \| "readonly_review"`, optional `check_workspace_status`). Returns immediately. |
 | `codex_status` | Lightweight status snapshot (`dispatching`, `delivery_unconfirmed`, `queued`, `running`, `waiting_approval`, `completed`, `failed`, `aborted`) separated from `observation_status` (`ok`, `degraded`). |
-| `codex_result` | Collect raw `final_message`, self-reported `delivery` (`kt-delivery-v1` with narrow trailing `json` fallback), and objective `observed` metrics. Supports `wait_seconds` polling (recommended `60–120` for Antigravity; returns early on `waiting_approval`/degraded/unconfirmed) and optional `include_trace: true`. |
+| `codex_result` | Collect `final_message` (which can be truncated), self-reported `delivery` (`kt-delivery-v1` with narrow trailing `json` fallback), and objective `observed` metrics. Supports `wait_seconds` polling (recommended `60–120` for Antigravity; returns early on `waiting_approval`/degraded/unconfirmed) and optional `include_trace: true`. |
 
 ### Structured Delivery (`kt-delivery-v1`)
 Ask Codex to append a fenced `kt-delivery-v1` JSON block at the end of its final answer:
@@ -166,7 +166,7 @@ If you previously ran **v0.2.0** (which stored all dispatches in a single `~/.co
 - **`Refusing to execute Windows batch wrapper (.cmd/.bat)`**: Point `CODEX_EXE` to the native `codex.exe` (auto-discovered from `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe` by default). Batch wrappers are rejected to prevent shell argument expansion of prompt text.
 - **Task stays in `delivery_unconfirmed`**: Do not auto-resend with a new `request_id` immediately. Poll `codex_status` / `codex_result` first—if Codex Desktop picked up the task, KTCodexBridge will automatically claim it via `[kt-task:<request_id>]`.
 - **Task shows `waiting_approval` or 45s+ without new events**: Check the right-hand Codex Desktop window in case an approval dialog is waiting for your click.
-- **Long-running tasks & 180s MCP timeout**: Antigravity's MCP client times out around 180s per tool call. Pass `wait_seconds: 90` (at most `120`) in `codex_result` and poll in segments if `wait_timed_out: true` is returned. Leave `resume` at its default `false` on Microsoft Store Codex Desktop to avoid local daemon warnings.
+- **Long-running tasks & 180s MCP timeout**: Antigravity's MCP client times out around 180s per tool call. Pass `wait_seconds: 90` (at most `120`) in `codex_result` and poll in segments if `wait_timed_out: true` is returned. Leave `resume` at its default `false` on Microsoft Store Codex Desktop to avoid local daemon warnings. If one occurs, inspect the original `request_id` before considering another dispatch.
 - **Filing a bug report**: Run `node src/server.mjs --doctor --json` and paste the redacted output into a GitHub Issue.
 
 ---
