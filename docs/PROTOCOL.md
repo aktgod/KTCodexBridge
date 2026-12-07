@@ -1,4 +1,4 @@
-# KTCodexBridge Protocol & Recovery Semantics (v1.0.0)
+# KTCodexBridge Protocol & Recovery Semantics (v1.0.1)
 
 This document defines the stable tool contracts, state machine transitions, idempotency rules, and structured delivery schema (`kt-delivery-v1`) for **KTCodexBridge**.
 
@@ -77,7 +77,7 @@ Optional `check_workspace_status: true` compares `git status --porcelain -uall` 
 
 ## 5. Dual-Layer Structured Delivery (`delivery` + `observed`)
 
-`codex_result` always preserves the raw `final_message` and returns two independent layers:
+`codex_result` parses `delivery` from the full raw assistant answer and returns `final_message` (default cap `12,000` chars; sets `truncated: true` when truncated, adjustable via `max_chars` up to `50,000`) alongside two independent layers:
 
 ### Layer A: `delivery` (`source: "self_reported"`, format `kt-delivery-v1`)
 

@@ -269,11 +269,11 @@ async function run() {
 
     client = new McpClient();
     const init = await client.request("initialize", { protocolVersion: "2024-11-05" });
-    assert.equal(init.result.serverInfo.version, "1.0.0");
+    assert.equal(init.result.serverInfo.version, "1.0.1");
 
     const listed = await client.callTool("codex_list_threads", { limit: 10 });
     assert.equal(listed.threads.length, 2);
-    console.log("[PASS] 0. Handshake (v1.0.0) & codex_list_threads");
+    console.log("[PASS] 0. Handshake (v1.0.1) & codex_list_threads");
 
     // Verify migration finished cleanly and retired legacy file
     assert.equal(fs.existsSync(legacyStatePath), false, "Legacy state.json should be renamed to .migrated");
@@ -815,7 +815,7 @@ process.exit(1);
       },
     });
     const doctor = JSON.parse(doctorRaw);
-    assert.equal(doctor.version, "1.0.0");
+    assert.equal(doctor.version, "1.0.1");
     assert.equal(doctor.redacted, true);
     assert.ok(doctor.checks.environment);
     assert.ok(doctor.checks.queue_capability);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * KTCodexBridge MCP Server (v1.0.0, zero-dependency Node.js ESM)
+ * KTCodexBridge MCP Server (v1.0.1, zero-dependency Node.js ESM)
  * Bridges Antigravity (Gemini) with Windows ChatGPT/Codex Desktop App.
  *
  * Dispatch channel : bundled `codex.exe queue --thread <uuid> --message <text>`
@@ -26,7 +26,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-desktop";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.0.1";
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 const SESSIONS_DIR = path.join(CODEX_HOME, "sessions");
