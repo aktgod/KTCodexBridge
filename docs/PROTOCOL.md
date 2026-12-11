@@ -1,4 +1,4 @@
-# KTCodexBridge Protocol & Recovery Semantics (v1.1.2)
+# KTCodexBridge Protocol & Recovery Semantics (v1.1.3)
 
 This document defines the stable tool contracts, state machine transitions, idempotency rules, and structured delivery schema (`kt-delivery-v1`) for **KTCodexBridge**.
 
@@ -9,7 +9,7 @@ This document defines the stable tool contracts, state machine transitions, idem
 KTCodexBridge is a zero-dependency Node.js MCP server (JSON-RPC 2.0 over stdio NDJSON) bridging an MCP client (such as Antigravity) with the native **Windows ChatGPT / Codex Desktop App**:
 
 - **Dispatch channel**: Invokes the bundled native `codex.exe queue --thread <uuid> --message <tagged_text>` directly (`shell: false`; `.cmd`/`.bat` wrappers are explicitly rejected).
-- **Observation channel**: Reads local Codex session metadata (`~/.codex/session_index.jsonl`) and per-thread JSONL rollout logs (`~/.codex/sessions/**/rollout-*-<thread_id>.jsonl`).
+- **Observation channel**: Reads local Codex session metadata (`~/.codex/session_index.jsonl`) and per-thread JSONL rollout logs (`~/.codex/sessions/**/rollout-*-<thread_id>.jsonl`). `codex_list_threads` always reports `scope: "local_session_index"` and `filtered_out_without_session_file` (when `require_session_file: true`), and returns a targeted `hint` on empty results distinguishing "matched in local index but no local rollout log found" from "no match in local index (cloud/web ChatGPT conversations are not listed)".
 - **Persistence**: Stores one atomic JSON file per `request_id` under `~/.codex/kt-codex-bridge/dispatches/<request_id>.json` using `O_CREAT | O_EXCL` exclusive creation and bounded Windows-safe atomic rename retries.
 
 ---
@@ -99,6 +99,7 @@ Parsed from the last complete top-level ```` ```kt-delivery-v1 ```` JSON block i
 
 - `delivery.status`: `"parsed"` | `"missing"` | `"invalid"` (missing or invalid blocks never fail the turn or discard `final_message`).
 - `delivery.matched_via`: `"fence"` when matched via the standard ```` ```kt-delivery-v1 ```` block (always preferred; if broken, returns `"invalid"` without falling back), or `"json_type_fallback"` when no standard block exists and a trailing complete ```` ```json ```` block explicitly contains `"type": "kt-delivery-v1"` or `"format": "kt-delivery-v1"` (plain trailing JSON blocks without markers return `"missing"`; conflicting `type`/`format` markers return `"invalid"`).
+- `delivery.missing_keys` & `delivery.unknown_keys` (present when `status: "parsed"`): `missing_keys` lists any of `["changed_files", "checks", "blockers"]` omitted from the raw JSON object (explicit `[]` counts as provided; `plan_revision` is optional); `unknown_keys` lists extra top-level keys outside `plan_revision`, `changed_files`, `checks`, `blockers`, `type`, and `format`. Both are diagnostic only and do not change `status: "parsed"`.
 - `plan_revision`: optional (`string | number`).
 - `changed_files`: optional array of path strings (defaults to `[]`).
 - `checks`: optional array of objects; `status` must be `"passed"`, `"failed"`, or `"not_run"`. A `passed` or `failed` check needs a non-blank string in `cmd` or `name`.

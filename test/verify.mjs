@@ -269,11 +269,11 @@ async function run() {
 
     client = new McpClient();
     const init = await client.request("initialize", { protocolVersion: "2024-11-05" });
-    assert.equal(init.result.serverInfo.version, "1.1.2");
+    assert.equal(init.result.serverInfo.version, "1.1.3");
 
     const listed = await client.callTool("codex_list_threads", { limit: 10 });
     assert.equal(listed.threads.length, 2);
-    console.log("[PASS] 0. Handshake (v1.1.2) & codex_list_threads");
+    console.log("[PASS] 0. Handshake (v1.1.3) & codex_list_threads");
 
     // Verify migration finished cleanly and retired legacy file
     assert.equal(fs.existsSync(legacyStatePath), false, "Legacy state.json should be renamed to .migrated");
@@ -815,7 +815,7 @@ process.exit(1);
       },
     });
     const doctor = JSON.parse(doctorRaw);
-    assert.equal(doctor.version, "1.1.2");
+    assert.equal(doctor.version, "1.1.3");
     assert.equal(doctor.redacted, true);
     assert.ok(doctor.checks.environment);
     assert.ok(doctor.checks.queue_capability);
@@ -918,6 +918,12 @@ process.exit(1);
     assert.equal(rFallbackOk.delivery.status, "parsed");
     assert.equal(rFallbackOk.delivery.matched_via, "json_type_fallback");
     assert.equal(rFallbackOk.delivery.data.plan_revision, "r3");
+    assert.deepEqual(rFallbackOk.delivery.missing_keys, []);
+    assert.deepEqual(
+      rFallbackOk.delivery.unknown_keys,
+      [],
+      "Fallback marker keys (type/format) must not appear in unknown_keys"
+    );
 
     const rPlainJson = await client.callTool("codex_result", {
       thread: THREAD_GIT,
@@ -991,9 +997,54 @@ process.exit(1);
       if (fixture.status === "parsed") {
         assert.equal(result.delivery.data.plan_revision, "actual");
         assert.equal(result.delivery.matched_via, "json_type_fallback");
+        assert.deepEqual(result.delivery.missing_keys, ["changed_files", "checks", "blockers"]);
+        assert.deepEqual(result.delivery.unknown_keys, []);
       }
     }
-    console.log("[PASS] 11. Delivery fallback, nested examples, and check validation");
+
+    // v1.1.3 delivery schema drift diagnostics (missing_keys / unknown_keys)
+    appendEvents(SESSION_GIT, [
+      {
+        timestamp: new Date().toISOString(),
+        ordinal: 116,
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          turn_id: "turn_v113_delivery_drift",
+          last_agent_message:
+            '```kt-delivery-v1\n{"plan_revision":"r4","loopback_suites_passed":4,"cooldown_stage":"RateLimitCooldown"}\n```',
+          duration_ms: 300,
+        },
+      },
+      {
+        timestamp: new Date().toISOString(),
+        ordinal: 117,
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          turn_id: "turn_v113_delivery_explicit_empty",
+          last_agent_message:
+            '```kt-delivery-v1\n{"changed_files":[],"checks":[],"blockers":[]}\n```',
+          duration_ms: 300,
+        },
+      },
+    ]);
+    const rDrift = await client.callTool("codex_result", {
+      thread: THREAD_GIT,
+      turn_id: "turn_v113_delivery_drift",
+    });
+    assert.equal(rDrift.delivery.status, "parsed");
+    assert.deepEqual(rDrift.delivery.missing_keys, ["changed_files", "checks", "blockers"]);
+    assert.deepEqual(rDrift.delivery.unknown_keys, ["loopback_suites_passed", "cooldown_stage"]);
+
+    const rExplicitEmpty = await client.callTool("codex_result", {
+      thread: THREAD_GIT,
+      turn_id: "turn_v113_delivery_explicit_empty",
+    });
+    assert.equal(rExplicitEmpty.delivery.status, "parsed");
+    assert.deepEqual(rExplicitEmpty.delivery.missing_keys, []);
+    assert.deepEqual(rExplicitEmpty.delivery.unknown_keys, []);
+    console.log("[PASS] 11. Delivery fallback, nested examples, check validation, and key diagnostics");
 
     // -----------------------------------------------------------------------
     // Suite 12 (v1.1.0): expected_cwd pre-queue guardrail & idempotency interaction
@@ -1134,6 +1185,9 @@ process.exit(1);
     // Suite 13 (v1.1.0): require_session_file filters BEFORE limit
     // -----------------------------------------------------------------------
     const listAllTop1 = await client.callTool("codex_list_threads", { limit: 1 });
+    assert.equal(listAllTop1.scope, "local_session_index");
+    assert.equal(listAllTop1.filtered_out_without_session_file, 0);
+    assert.equal(listAllTop1.hint, undefined);
     assert.equal(listAllTop1.threads[0].thread_id, THREAD_NO_LOG);
     assert.equal(listAllTop1.threads[0].has_session_file, false);
 
@@ -1141,9 +1195,32 @@ process.exit(1);
       limit: 1,
       require_session_file: true,
     });
+    assert.equal(listFilteredTop1.scope, "local_session_index");
+    assert.equal(listFilteredTop1.filtered_out_without_session_file >= 1, true);
     assert.equal(listFilteredTop1.threads.length, 1, "Must filter BEFORE limit, not return empty");
     assert.equal(listFilteredTop1.threads[0].has_session_file, true);
     assert.notEqual(listFilteredTop1.threads[0].thread_id, THREAD_NO_LOG);
+
+    // v1.1.3 empty-result hints: distinguish missing rollout log vs no local index match
+    const listFilteredOutOnly = await client.callTool("codex_list_threads", {
+      query: THREAD_NO_LOG,
+      require_session_file: true,
+    });
+    assert.equal(listFilteredOutOnly.scope, "local_session_index");
+    assert.equal(listFilteredOutOnly.returned, 0);
+    assert.equal(listFilteredOutOnly.total_matched, 0);
+    assert.equal(listFilteredOutOnly.filtered_out_without_session_file, 1);
+    assert.match(listFilteredOutOnly.hint, /rollout log file/i);
+
+    const listNoMatch = await client.callTool("codex_list_threads", {
+      query: "nonexistent-cloud-chat-title-xyz",
+      require_session_file: true,
+    });
+    assert.equal(listNoMatch.scope, "local_session_index");
+    assert.equal(listNoMatch.returned, 0);
+    assert.equal(listNoMatch.total_matched, 0);
+    assert.equal(listNoMatch.filtered_out_without_session_file, 0);
+    assert.match(listNoMatch.hint, /local Codex session index/i);
     const statTrace = path.join(tmpRoot, "session-stat-trace.txt");
     const statProbe = path.join(tmpRoot, "session-stat-probe.mjs");
     fs.writeFileSync(statTrace, "");

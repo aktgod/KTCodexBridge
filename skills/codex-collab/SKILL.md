@@ -15,12 +15,12 @@ description: 仅当用户明确点名与 Codex（或 ChatGPT 桌面端）协作�
   - 每次新任务生成唯一 `request_id`；超时重试必须**冻结原 `request_id`、原载荷与规格版本**。
   - 桥接幂等校验比对 `thread`、去首尾空白的 `message` 与 `advisory_mode`（修改 `resume` 或 `check_workspace_status` 不会重新入队）。遇 `Idempotency conflict` 先核对原请求，**严禁随手换新 ID 绕过**。
   - 派发前记录工作区基线（如 `git status`）；确认上一请求已终止后，才可换新 `request_id` 发起返工。
-- **规格传递**：Codex 能读到同一版本时落盘规格文件（如 `docs/specs/<feature>.md`）并传路径 + `plan_revision` + 3～5 行核心边界；读不到时直接内联。
+- **规格传递**：Codex 能读到同一版本时落盘规格文件（如 `docs/specs/<feature>.md`）并传路径 + `plan_revision` + 3～5 行核心边界；读不到时直接内联。跨端共用的魔法字符串（如 Stage 枚举、事件名、序列化值）必须在共享契约或类型定义中写死，并在验收时用共用夹具核对。
 - **只读与所有权边界**：
   - `advisory_mode: "readonly_review"` 会自动附加禁写前缀，但 `enforcement: "advisory"` 仅为行为约定，仍需在提示词中声明禁写并可辅以 `check_workspace_status: true`（注：`status/result` 认领回合时会更新桥接本地状态，不改项目仓库）。
   - 并行开发时严格隔离目录所有权（前端归 Antigravity、后端归 Codex）；共享配置与接口契约由 Antigravity 统一维护。
 
-## 3. 四场景路由
+## 3. 五场景路由
 
 | 场景 | `advisory_mode` | 关键参数与要点 |
 | :--- | :--- | :--- |
@@ -28,6 +28,7 @@ description: 仅当用户明确点名与 Codex（或 ChatGPT 桌面端）协作�
 | **只读代码审计** | `readonly_review` | 开启 `check_workspace_status: true`，限定审查范围，按严重级别输出问题与位置 |
 | **独立脚本 / 单测** | `implement` | 写清目标路径、输入输出契约与验收命令，完成后由 Antigravity 实测 |
 | **第二意见 / 疑难 Debug** | `readonly_review` | 提供现象、日志与关键路径，要求独立诊断与反驳意见，不改代码 |
+| **云端 ChatGPT 会话读取** | `readonly_review` | `codex_list_threads` 仅索引本机线程不含云端会话；正式交接优先落盘 `.md`，临时查阅手机/网页对话可派发本地 Codex 线程只读代查并摘要 |
 
 ## 4. 状态监控、异常处置与接管
 - **统一恢复键**：`codex_dispatch` 遇 CLI 失败可能返回 MCP `isError`，回执不匹配可能返回 `ok: false` + `pending:<request_id>`；**所有未确认场景统一用原 `request_id` 调 `codex_status` / `codex_result`**。
@@ -41,13 +42,13 @@ description: 仅当用户明确点名与 Codex（或 ChatGPT 桌面端）协作�
 
 ## 5. 验收与返工熔断
 - **硬核验收清单**：`delivery` 是 Codex 自报，`observed` 仅是日志摘要（未匹配回合时计数为 0、`file_edits_observed` 为 `unknown`），`workspace_status_changed: "unchanged"` 只表示 Git 状态条目未变——**三者均不能单独替代验收**。收尾必须逐项核对：
-  1. Git 仓库核对暂存差异、未暂存差异和未跟踪文件的内容，防止越界或误归因并行改动；非 Git 目录比较派发前后的文件基线，并核对编译/测试夹具结果；
+  1. Git 仓库按约定目录执行 `git status --short -- <dir>`、`git diff --stat -- <dir>`（未暂存）与 `git diff --cached --stat -- <dir>`（已暂存），并另核未跟踪文件内容，防止越界或误归因并行改动（已有脏改动或同目录并行时需对照派发前基线或用独立 worktree）；非 Git 目录比较派发前后的文件基线，并核对编译/测试夹具结果；
   2. 必跑检查结果（`not_run` 或 `failed` 保留为待验收）；
   3. 未决 `blockers`。
 - **返工熔断**：同一任务最多自动返工 **2 次**（按任务累计，换新 `request_id` 不重置）；第 2 次仍未通过、或验收标准不清/权限受阻时立即停止，汇总差异、失败检查与待决事项交由用户拍板。
 
 ## 6. 结构化回执格式（`kt-delivery-v1`）
-需要结构化验收时，要求 Codex 在回复末尾附带下述块，并**明确强调代码块语言标识必须写 `kt-delivery-v1`，不要写成 `json`**（桥接从完整回复解析 `delivery`，标准围栏优先，无标准围栏时仅对末尾带精确 `type`/`format: "kt-delivery-v1"` 标记的 `json` 块做窄回退；返回的 `final_message` 默认上限 `12,000` 字符并在超长时标记 `truncated: true`，可传 `max_chars` 读取更多；`missing`/`invalid` 不影响回合状态）：
+需要结构化验收时，**直接把下述最小模板贴在派发消息末尾**，要求 Codex 显式保留 `changed_files`、`checks`、`blockers` 三个键（确实为空才写 `[]`，勿自行改名），并**明确强调代码块语言标识必须写 `kt-delivery-v1`，不要写成 `json`**（桥接从完整回复解析 `delivery`，标准围栏优先，无标准围栏时仅对末尾带精确 `type`/`format: "kt-delivery-v1"` 标记的 `json` 块做窄回退；`status: "parsed"` 时附带 `missing_keys`/`unknown_keys` 诊断，漏填标准字段可要求补交或直接走硬验收；返回的 `final_message` 默认上限 `12,000` 字符并在超长时标记 `truncated: true`，可传 `max_chars` 读取更多；`missing`/`invalid` 不影响回合状态）：
 
 ````markdown
 ```kt-delivery-v1

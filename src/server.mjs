@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * KTCodexBridge MCP Server (v1.1.2, zero-dependency Node.js ESM)
+ * KTCodexBridge MCP Server (v1.1.3, zero-dependency Node.js ESM)
  * Bridges Antigravity (Gemini) with Windows ChatGPT/Codex Desktop App.
  *
  * Dispatch channel : bundled `codex.exe queue --thread <uuid> --message <text>`
@@ -26,7 +26,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-desktop";
-const SERVER_VERSION = "1.1.2";
+const SERVER_VERSION = "1.1.3";
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 const SESSIONS_DIR = path.join(CODEX_HOME, "sessions");
@@ -785,6 +785,15 @@ function parseSessionTurns(filePath) {
 // ---------------------------------------------------------------------------
 
 const VALID_CHECK_STATUSES = new Set(["passed", "failed", "not_run"]);
+const DELIVERY_EXPECTED_KEYS = ["changed_files", "checks", "blockers"];
+const DELIVERY_KNOWN_KEYS = new Set([
+  "plan_revision",
+  "changed_files",
+  "checks",
+  "blockers",
+  "type",
+  "format",
+]);
 
 function validateDeliveryObject(rawObj, matchedVia) {
   if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) {
@@ -898,11 +907,18 @@ function validateDeliveryObject(rawObj, matchedVia) {
     blockers,
   };
 
+  const missingKeys = DELIVERY_EXPECTED_KEYS.filter(
+    (k) => !Object.prototype.hasOwnProperty.call(rawObj, k) || rawObj[k] === undefined
+  );
+  const unknownKeys = Object.keys(rawObj).filter((k) => !DELIVERY_KNOWN_KEYS.has(k));
+
   return {
     status: "parsed",
     source: "self_reported",
     format: "kt-delivery-v1",
     matched_via: matchedVia,
+    missing_keys: missingKeys,
+    unknown_keys: unknownKeys,
     data,
   };
 }
@@ -1265,9 +1281,27 @@ async function toolListThreads(args = {}) {
     };
   });
 
+  const filteredOutWithoutSessionFile = requireSessionFile
+    ? threads.length - matched.length
+    : 0;
+
+  let hint;
+  if (sliced.length === 0) {
+    if (requireSessionFile && filteredOutWithoutSessionFile > 0) {
+      hint =
+        "Matching thread(s) exist in the local session index, but no local rollout log file was found (not yet created, cleaned up, or inaccessible). Open the thread or send a message in Codex Desktop and retry.";
+    } else {
+      hint =
+        "This list only reads the local Codex session index (excluding cloud/web ChatGPT conversations). Check the thread name or use a local thread / exported markdown file.";
+    }
+  }
+
   return {
+    scope: "local_session_index",
     total_matched: requireSessionFile ? matched.length : threads.length,
     returned: sliced.length,
+    filtered_out_without_session_file: filteredOutWithoutSessionFile,
+    ...(hint ? { hint } : {}),
     codex_exe: findCodexExe(),
     threads: sliced,
   };
@@ -1947,7 +1981,7 @@ const TOOLS = [
   {
     name: "codex_list_threads",
     description:
-      "List recent ChatGPT/Codex Desktop App threads (chat names, UUIDs, working directories, last updated timestamps). Use for initial binding, switching projects, or recovery; prefer passing thread UUID to codex_dispatch afterwards.",
+      "List recent local ChatGPT/Codex Desktop App threads from the local session index (excluding cloud/web conversations). Returns chat names, UUIDs, working directories, last updated timestamps, and scope/empty-result hints. Use for initial binding, switching projects, or recovery; prefer passing thread UUID to codex_dispatch afterwards.",
     inputSchema: {
       type: "object",
       properties: {
